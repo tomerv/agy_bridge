@@ -6,6 +6,7 @@ import asyncio
 import html
 import json
 import logging
+import os
 import re
 import time
 from collections.abc import Awaitable, Callable, Sequence
@@ -13,6 +14,8 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+
+os.environ.setdefault("PTB_TIMEDELTA", "1")
 
 from telegram import Bot, ForumTopic, InlineKeyboardMarkup, Message
 from telegram.error import BadRequest, NetworkError, RetryAfter

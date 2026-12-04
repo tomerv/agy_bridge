@@ -15,6 +15,8 @@ import time
 from pathlib import Path
 from typing import Any
 
+os.environ.setdefault("PTB_TIMEDELTA", "1")
+
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.error import RetryAfter, TelegramError
 from telegram.ext import (
@@ -483,13 +485,13 @@ class AgyBridge(
             self.trace.log("status", "status_retired", msg_id=old_msg_id, action="deleted")
             return
         except RetryAfter as exc:
-            record_retry_after(self.config.allowed_chat_id, exc.retry_after)
+            wait = record_retry_after(self.config.allowed_chat_id, exc.retry_after)
             self.trace.log(
                 "status",
                 "status_retired",
                 msg_id=old_msg_id,
                 action="retry_after",
-                retry_after=exc.retry_after,
+                retry_after=round(wait, 2),
             )
             return
         except Exception as exc:
