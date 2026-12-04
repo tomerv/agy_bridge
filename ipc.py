@@ -28,7 +28,7 @@ from tg_helpers import (
     send_message_safe,
     split_text,
 )
-from trace_log import TraceLogger, preview_text
+from trace_log import TraceLogger, format_trace_fields, preview_text
 from workspace_mgr import GENERAL_THREAD_ID, WorkspaceManager
 
 LOGGER = logging.getLogger("agy-bridge.ipc")
@@ -90,6 +90,22 @@ class BridgeIpcServer:
         self._message_exists_fn = message_exists_fn
         self._trace = trace
         self._server: asyncio.AbstractServer | None = None
+
+    def _log_ipc(
+        self,
+        action: str,
+        *,
+        tid: int | None = None,
+        level: int = logging.INFO,
+        **fields: Any,
+    ) -> None:
+        if self._trace is not None:
+            self._trace.log(
+                "ipc", action, tid=tid, logger=LOGGER, level=level, **fields
+            )
+            return
+        detail = format_trace_fields(tid=tid, **fields)
+        LOGGER.log(level, "ipc %s%s", action, f" {detail}" if detail else "")
 
     async def start(self) -> None:
         self.sock_path.parent.mkdir(parents=True, exist_ok=True)
@@ -530,39 +546,20 @@ class BridgeIpcServer:
                 raise ValueError(f"Unknown action: {action}")
 
             elapsed_ms = round((time.monotonic() - t0) * 1000, 1)
-            detail_parts = [f"tid={log_tid}"] if log_tid is not None else []
-            for k, v in summary.items():
-                detail_parts.append(f"{k}={v!r}" if isinstance(v, str) else f"{k}={v}")
-            detail_str = (" " + " ".join(detail_parts)) if detail_parts else ""
-            LOGGER.info("IPC action %s%s elapsed_ms=%.1f", action, detail_str, elapsed_ms)
-            if self._trace is not None:
-                self._trace.log(
-                    "ipc",
-                    f"ipc_{action}",
-                    tid=log_tid,
-                    ok=True,
-                    elapsed_ms=elapsed_ms,
-                    **summary,
-                )
+            self._log_ipc(
+                action, tid=log_tid, ok=True, elapsed_ms=elapsed_ms, **summary
+            )
         except Exception as exc:
             elapsed_ms = round((time.monotonic() - t0) * 1000, 1)
             err_text = format_exception_text(exc)
-            LOGGER.warning(
-                "Unix IPC request failed (action=%s, tid=%s, elapsed_ms=%.1f): %s",
+            self._log_ipc(
                 action,
-                log_tid,
-                elapsed_ms,
-                err_text,
+                tid=log_tid,
+                ok=False,
+                elapsed_ms=elapsed_ms,
+                error=err_text,
+                level=logging.WARNING,
             )
-            if self._trace is not None:
-                self._trace.log(
-                    "ipc",
-                    f"ipc_{action}",
-                    tid=log_tid,
-                    ok=False,
-                    elapsed_ms=elapsed_ms,
-                    error=err_text,
-                )
             resp = {"ok": False, "error": err_text}
         finally:
             try:

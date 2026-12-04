@@ -131,52 +131,20 @@ class AgyBridge(
         )
         self._register_handlers()
 
-    @staticmethod
-    def _format_log_fields(fields: dict[str, Any]) -> str:
-        parts: list[str] = []
-        for k, v in fields.items():
-            if v is None:
-                continue
-            if isinstance(v, str):
-                parts.append(f"{k}={preview_text(v, 120)!r}")
-            else:
-                parts.append(f"{k}={v}")
-        return " ".join(parts)
-
     def _log_action(
         self,
-        action_name: str,
+        event: str,
         /,
         *,
         tid: int | None = None,
         sid: str | None = None,
         level: int = logging.INFO,
-        trace_event: str | None = None,
-        emit_trace: bool = True,
         **fields: Any,
     ) -> None:
-        """Log a compact, secret-free action record to LOGGER and optionally trace.jsonl."""
-        log_fields: dict[str, Any] = {}
-        if tid is not None:
-            log_fields["tid"] = tid
-        if sid is not None:
-            log_fields["sid"] = sid
-        for k, v in fields.items():
-            if v is not None:
-                log_fields[k] = preview_text(v, 120) if isinstance(v, str) else v
-        detail = self._format_log_fields(log_fields)
-        if detail:
-            LOGGER.log(level, "Bridge action %s %s", action_name, detail)
-        else:
-            LOGGER.log(level, "Bridge action %s", action_name)
-        if emit_trace:
-            self.trace.log(
-                "bridge",
-                trace_event or action_name,
-                tid=tid,
-                sid=sid,
-                **{k: v for k, v in fields.items() if v is not None},
-            )
+        """Record a unified bridge event in trace.jsonl and mirror it to LOGGER."""
+        self.trace.log(
+            "bridge", event, tid=tid, sid=sid, logger=LOGGER, level=level, **fields
+        )
 
     def _register_handlers(self) -> None:
         for name, handler in (
@@ -695,18 +663,11 @@ class AgyBridge(
                 if attempts >= MAX_AUTO_RESUME_ATTEMPTS:
                     self.store.clear_active_turn(tid)
                     self.store.set_topic_queue(tid, [])
-                    self.trace.log(
-                        "bridge",
-                        "auto_resume_exhausted",
-                        tid=tid,
-                        attempts=attempts,
-                    )
                     self._log_action(
                         "auto_resume_exhausted",
                         tid=tid,
                         attempts=attempts,
                         level=logging.WARNING,
-                        emit_trace=False,
                     )
                     try:
                         await self._send_plain(
@@ -783,21 +744,12 @@ class AgyBridge(
                         mode = "replay_prompt"
 
                 self.store.set_topic_queue(tid, queued_raw)
-                self.trace.log(
-                    "bridge",
-                    "auto_resume_enqueued",
-                    tid=tid,
-                    mode=mode,
-                    attempt=next_attempt,
-                    queued_followups=len(queued_raw),
-                )
                 self._log_action(
                     "auto_resume_enqueued",
                     tid=tid,
                     mode=mode,
                     attempt=next_attempt,
                     queued_followups=len(queued_raw),
-                    emit_trace=False,
                 )
                 try:
                     await self._send_plain(
@@ -875,8 +827,7 @@ class AgyBridge(
                 full_text=rec_preview,
                 sent_at=sent_meta["sent_at"],
             )
-        self.trace.log(
-            "bridge",
+        self._log_action(
             "final_send",
             tid=thread_id,
             msg_id=out_id,
@@ -884,14 +835,6 @@ class AgyBridge(
             chars=len(text),
             parse_mode=parse_mode,
             preview=preview_text(rec_preview, 100),
-        )
-        self._log_action(
-            "final_send",
-            tid=thread_id,
-            msg_id=out_id,
-            replaced_status_id=status_msg_id,
-            chars=len(text),
-            emit_trace=False,
         )
         if status_msg_id is not None:
             await self._retire_old_status_message(status_msg_id)
@@ -1071,8 +1014,7 @@ class AgyBridge(
                                 it.source_msgs
                             )
                             if deleted_cnt > 0:
-                                self.trace.log(
-                                    "bridge",
+                                self._log_action(
                                     "queued_messages_pruned",
                                     tid=state.thread_id,
                                     deleted_count=deleted_cnt,
@@ -1293,8 +1235,7 @@ class AgyBridge(
                         self._record_sent_message(sent, tid, "bot", chunk)
                         if isinstance(getattr(sent, "message_id", None), int):
                             sent_ids.append(sent.message_id)
-                    self.trace.log(
-                        "bridge",
+                    self._log_action(
                         "mid_turn_send",
                         tid=tid,
                         msg_ids=sent_ids,
@@ -1302,26 +1243,9 @@ class AgyBridge(
                         chunks=len(chunks),
                         preview=preview_text(text, 100),
                     )
-                    self._log_action(
-                        "mid_turn_send",
-                        tid=tid,
-                        chunks=len(chunks),
-                        chars=len(text),
-                        emit_trace=False,
-                    )
                     await updater.reset_below_mid_turn("⏳ Working...")
 
                 model_label = (model_spec or {}).get("preset") or (model_spec or {}).get("model")
-                self.trace.log(
-                    "bridge",
-                    "turn_start",
-                    tid=tid,
-                    kind=turn_kind,
-                    sid=conv_id,
-                    steered=steered,
-                    model=model_label,
-                    prompt_len=len(effective_prompt),
-                )
                 self._log_action(
                     "turn_start",
                     tid=tid,
@@ -1329,8 +1253,7 @@ class AgyBridge(
                     kind=turn_kind,
                     steered=steered,
                     model=model_label,
-                    chars=len(effective_prompt),
-                    emit_trace=False,
+                    prompt_len=len(effective_prompt),
                 )
                 result = await self.runner.run_turn(
                     prompt=effective_prompt,
@@ -1360,21 +1283,6 @@ class AgyBridge(
                 (time.monotonic() - (state.active_started_at or time.monotonic())) * 1000,
                 1,
             )
-            self.trace.log(
-                "bridge",
-                "turn_end",
-                tid=tid,
-                kind=turn_kind,
-                sid=result.conversation_id,
-                status=result.status,
-                cancelled=result.cancelled,
-                steered=state.steered,
-                dispatched=getattr(result, "dispatched", True),
-                final_len=len(result.final_text or ""),
-                mid_turn_count=getattr(result, "delivered_mid_turn_count", 0),
-                has_questions=bool(result.pending_questions),
-                error=result.error,
-            )
             self._log_action(
                 "turn_end",
                 tid=tid,
@@ -1383,11 +1291,13 @@ class AgyBridge(
                 status=result.status,
                 exit_code=getattr(result, "exit_code", None),
                 elapsed_ms=elapsed_ms,
-                final_chars=len(result.final_text or ""),
-                mid_turn_count=getattr(result, "delivered_mid_turn_count", 0),
                 cancelled=result.cancelled,
+                steered=state.steered,
+                dispatched=getattr(result, "dispatched", True),
+                final_len=len(result.final_text or ""),
+                mid_turn_count=getattr(result, "delivered_mid_turn_count", 0),
+                has_questions=bool(result.pending_questions),
                 error=result.error,
-                emit_trace=False,
             )
             if result.conversation_id and result.conversation_id != conv_id:
                 self.store.set_conversation_id(tid, result.conversation_id)

@@ -147,6 +147,38 @@ class TraceLoggerTest(unittest.TestCase):
             bridge_logger.warning("expected warning for capture")
         self.assertEqual(len(captured.output), 1)
 
+    def test_logger_mirroring_without_file_and_no_global_trace_logger(self) -> None:
+        mirror_logger = logging.getLogger("agy-bridge.test_mirror")
+        tl_off = TraceLogger(None)
+        with self.assertLogs("agy-bridge.test_mirror", level="INFO") as cap:
+            tl_off.log(
+                "bridge",
+                "ping",
+                tid=1,
+                logger=mirror_logger,
+                preview="secret preview",
+                count=3,
+            )
+        self.assertEqual(cap.output, ["INFO:agy-bridge.test_mirror:bridge ping tid=1 count=3"])
+        self.assertNotIn("secret preview", cap.output[0])
+
+        with tempfile.TemporaryDirectory() as td:
+            log_path = Path(td) / "trace.jsonl"
+            before_keys = set(logging.Logger.manager.loggerDict.keys())
+            tl_on = TraceLogger(log_path)
+            try:
+                tl_on.log("bridge", "ping", tid=2, logger=mirror_logger, preview="secret")
+                after_keys = set(logging.Logger.manager.loggerDict.keys())
+                new_trace_loggers = [
+                    k for k in (after_keys - before_keys) if k.startswith("agy-bridge.trace.")
+                ]
+                self.assertEqual(new_trace_loggers, [])
+            finally:
+                tl_on.close()
+            rows = [json.loads(ln) for ln in log_path.read_text(encoding="utf-8").splitlines()]
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0]["preview"], "secret")
+
 
 class ConfigTraceTest(unittest.TestCase):
     def test_trace_log_path_defaults_and_overrides(self) -> None:
@@ -354,6 +386,8 @@ class BridgeStatusTraceTest(unittest.IsolatedAsyncioTestCase):
                 "final_send",
             ):
                 self.assertIn(expected, events)
+            self.assertEqual(events.count("prompt_enqueued"), 1)
+            self.assertEqual(events.count("final_send"), 1)
 
     async def test_bridge_and_ipc_actions_emit_logs_and_trace_events(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -490,26 +524,26 @@ class BridgeStatusTraceTest(unittest.IsolatedAsyncioTestCase):
 
             joined_bridge_logs = "\n".join(bridge_logs.output)
             for marker in (
-                "Bridge action cmd_status",
-                "Bridge action cmd_usage",
-                "Bridge action cmd_model",
-                "Bridge action callback_query",
-                "Bridge action message_reaction",
+                "bridge cmd_status",
+                "bridge cmd_usage",
+                "bridge cmd_model",
+                "bridge callback_query",
+                "bridge message_reaction",
                 "TimeoutError",
             ):
                 self.assertIn(marker, joined_bridge_logs)
             self.assertTrue(
                 any(
-                    "WARNING:agy-bridge:Bridge action cmd_usage" in ln
+                    "WARNING:agy-bridge:bridge cmd_usage" in ln
                     for ln in bridge_logs.output
                 )
             )
 
             joined_ipc_logs = "\n".join(ipc_logs.output)
             for marker in (
-                "IPC action list_topics",
-                "IPC action send",
-                "Unix IPC request failed",
+                "ipc list_topics",
+                "ipc send",
+                "WARNING:agy-bridge.ipc:ipc unknown_op",
             ):
                 self.assertIn(marker, joined_ipc_logs)
 
@@ -525,11 +559,13 @@ class BridgeStatusTraceTest(unittest.IsolatedAsyncioTestCase):
                 "cmd_model",
                 "callback_query",
                 "message_reaction",
-                "ipc_list_topics",
-                "ipc_send",
-                "ipc_unknown_op",
+                "list_topics",
+                "send",
+                "unknown_op",
             ):
                 self.assertIn(expected, events)
+            ipc_evs = [r for r in records if r["src"] == "ipc"]
+            self.assertEqual([r["event"] for r in ipc_evs], ["list_topics", "send", "unknown_op"])
             usage_evs = [r for r in records if r["event"] == "cmd_usage"]
             self.assertEqual([r["ok"] for r in usage_evs], [True, False])
             self.assertEqual(usage_evs[1]["error"], "TimeoutError")

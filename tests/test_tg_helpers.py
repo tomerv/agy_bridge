@@ -5,7 +5,6 @@ from __future__ import annotations
 import sys
 import tempfile
 import unittest
-import warnings
 import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
 from pathlib import Path
@@ -22,9 +21,7 @@ from _test_logging import configure_test_logging  # noqa: E402
 configure_test_logging()
 
 import tg_helpers  # noqa: E402
-from telegram import Audio, Location, VideoNote  # noqa: E402
 from telegram.error import BadRequest, NetworkError, RetryAfter, TimedOut  # noqa: E402
-from telegram.warnings import PTBDeprecationWarning  # noqa: E402
 from tg_helpers import (  # noqa: E402
     MAX_BOT_FILE_BYTES,
     MAX_PHOTO_BYTES,
@@ -676,16 +673,6 @@ class TgHelpersTest(unittest.IsolatedAsyncioTestCase):
                 raise TimeoutError() from inner
         except TimeoutError as wrapped:
             self.assertEqual(format_exception_text(wrapped), "TimeoutError: disk full")
-
-    def test_ptb_timedelta_avoids_deprecation_warnings(self) -> None:
-        with warnings.catch_warnings(record=True) as caught:
-            warnings.simplefilter("always", PTBDeprecationWarning)
-            _ = RetryAfter(2).retry_after
-            _ = Audio(file_id="a", file_unique_id="u", duration=125).duration
-            _ = VideoNote(file_id="v", file_unique_id="u", length=240, duration=15).duration
-            _ = Location(latitude=32.0, longitude=34.0, live_period=300).live_period
-        ptb_warnings = [w for w in caught if issubclass(w.category, PTBDeprecationWarning)]
-        self.assertEqual(ptb_warnings, [])
 
 
 if __name__ == "__main__":

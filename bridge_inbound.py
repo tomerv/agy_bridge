@@ -108,19 +108,11 @@ class BridgeInboundMixin:
                     full_text=note_text,
                     sent_at=svc_meta["sent_at"],
                 )
-            self.trace.log(
-                "bridge",
-                "topic_service_event",
-                tid=thread_id,
-                msg_id=getattr(msg, "message_id", None),
-                notes=service_notes,
-            )
             self._log_action(
                 "topic_service_event",
                 tid=thread_id,
                 msg_id=getattr(msg, "message_id", None),
-                notes=", ".join(service_notes),
-                emit_trace=False,
+                notes=service_notes,
             )
             q_notes = self._pending_topic_notes.setdefault(thread_id, [])
             for snote in service_notes:
@@ -204,25 +196,16 @@ class BridgeInboundMixin:
             trace_extra["forwarded"] = True
         if getattr(msg, "external_reply", None) is not None:
             trace_extra["external_reply"] = True
-        self.trace.log(
-            "bridge",
+        self._log_action(
             "user_message_received",
             tid=thread_id,
             msg_id=msg.message_id,
             reply_to_msg_id=reply_to_id,
             chars=len(text),
             has_media=has_media,
+            media_group_id=meta["media_group_id"],
             preview=preview_text(rec_preview, 100),
             **trace_extra,
-        )
-        self._log_action(
-            "user_message_received",
-            tid=thread_id,
-            msg_id=msg.message_id,
-            kind=meta["kind"],
-            chars=len(text),
-            media_group_id=meta["media_group_id"],
-            emit_trace=False,
         )
         batch_label = topic_label if label_auth else None
         if msg.media_group_id:
@@ -288,19 +271,11 @@ class BridgeInboundMixin:
                         if getattr(queued_msg, "message_id", None) == msg.message_id:
                             buf.messages[idx] = msg
                             break
-                self.trace.log(
-                    "bridge",
+                self._log_action(
                     "user_message_edited",
                     tid=thread_id,
                     msg_id=msg.message_id,
                     action="live_location_updated",
-                )
-                self._log_action(
-                    "edited_message",
-                    tid=thread_id,
-                    msg_id=msg.message_id,
-                    action="live_location_updated",
-                    emit_trace=False,
                 )
                 return
             if not non_file_edit:
@@ -334,22 +309,13 @@ class BridgeInboundMixin:
                 if getattr(queued_msg, "message_id", None) == msg.message_id:
                     buf.messages[idx] = msg
                     _record_edit()
-                    self.trace.log(
-                        "bridge",
+                    self._log_action(
                         "user_message_edited",
                         tid=thread_id,
                         msg_id=msg.message_id,
                         chars=len(new_text),
                         action="updated_in_batch",
                         preview=preview_text(new_text, 100),
-                    )
-                    self._log_action(
-                        "edited_message",
-                        tid=thread_id,
-                        msg_id=msg.message_id,
-                        chars=len(new_text),
-                        action="updated_in_batch",
-                        emit_trace=False,
                     )
                     return
 
@@ -376,22 +342,13 @@ class BridgeInboundMixin:
                             qdict["raw_prompt"] = rendered
                     self.store.set_topic_queue(thread_id, queued)
                     _record_edit()
-                    self.trace.log(
-                        "bridge",
+                    self._log_action(
                         "user_message_edited",
                         tid=thread_id,
                         msg_id=msg.message_id,
                         chars=len(new_text),
                         action="updated_in_quota_queue",
                         preview=preview_text(new_text, 100),
-                    )
-                    self._log_action(
-                        "edited_message",
-                        tid=thread_id,
-                        msg_id=msg.message_id,
-                        chars=len(new_text),
-                        action="updated_in_quota_queue",
-                        emit_trace=False,
                     )
                     await self._send_plain(
                         thread_id,
@@ -422,22 +379,13 @@ class BridgeInboundMixin:
                         text_prefix=h_prefix,
                     )
                     _record_edit()
-                    self.trace.log(
-                        "bridge",
+                    self._log_action(
                         "user_message_edited",
                         tid=thread_id,
                         msg_id=msg.message_id,
                         chars=len(new_text),
                         action="updated_in_quota_hold",
                         preview=preview_text(new_text, 100),
-                    )
-                    self._log_action(
-                        "edited_message",
-                        tid=thread_id,
-                        msg_id=msg.message_id,
-                        chars=len(new_text),
-                        action="updated_in_quota_hold",
-                        emit_trace=False,
                     )
                     await self._send_plain(
                         thread_id,
@@ -467,22 +415,13 @@ class BridgeInboundMixin:
             if updated_in_queue:
                 self._sync_topic_queue(state)
                 _record_edit()
-                self.trace.log(
-                    "bridge",
+                self._log_action(
                     "user_message_edited",
                     tid=thread_id,
                     msg_id=msg.message_id,
                     chars=len(new_text),
                     action="updated_in_queue",
                     preview=preview_text(new_text, 100),
-                )
-                self._log_action(
-                    "edited_message",
-                    tid=thread_id,
-                    msg_id=msg.message_id,
-                    chars=len(new_text),
-                    action="updated_in_queue",
-                    emit_trace=False,
                 )
                 await self._send_plain(
                     thread_id,
@@ -519,22 +458,13 @@ class BridgeInboundMixin:
             edit_entry["meta_context"] = mc
         source_msgs = [edit_entry]
         prompt = _render_prompt_from_parts(source_msgs, text_prefix=text_prefix)
-        self.trace.log(
-            "bridge",
+        self._log_action(
             "user_message_edited",
             tid=thread_id,
             msg_id=msg.message_id,
             chars=len(new_text),
             action="forwarded",
             preview=preview_text(new_text, 100),
-        )
-        self._log_action(
-            "edited_message",
-            tid=thread_id,
-            msg_id=msg.message_id,
-            chars=len(new_text),
-            action="forwarded",
-            emit_trace=False,
         )
         if self._questions.has_for_topic(thread_id):
             await self._dismiss_topic_question(
@@ -625,19 +555,11 @@ class BridgeInboundMixin:
         else:
             prompt = f"[User retracted their vote in poll {q_label}]"
         self._ensure_topic_provisioned(thread_id)
-        self.trace.log(
-            "bridge",
+        self._log_action(
             "poll_answer_received",
             tid=thread_id,
             poll_id=pid,
             option_ids=opt_ids,
-        )
-        self._log_action(
-            "poll_answer",
-            tid=thread_id,
-            poll_id=pid,
-            option_ids=opt_ids,
-            emit_trace=False,
         )
         await self._enqueue_prompt(thread_id, prompt)
 
@@ -893,8 +815,7 @@ class BridgeInboundMixin:
             )
             self.store.set_topic_queue(thread_id, queued)
             if time.time() >= float(hold["reset_at"]):
-                self.trace.log(
-                    "bridge",
+                self._log_action(
                     "prompt_enqueued",
                     tid=thread_id,
                     chars=len(prompt),
@@ -902,32 +823,15 @@ class BridgeInboundMixin:
                     active_kind=None,
                     action="released_quota_hold",
                 )
-                self._log_action(
-                    "prompt_enqueued",
-                    tid=thread_id,
-                    kind="prompt",
-                    chars=len(prompt),
-                    outcome="released_quota_hold",
-                    emit_trace=False,
-                )
                 await self._release_quota_hold(thread_id, reason="user_message")
                 return
-            self.trace.log(
-                "bridge",
+            self._log_action(
                 "prompt_enqueued",
                 tid=thread_id,
                 chars=len(prompt),
                 busy=False,
                 active_kind=None,
                 action="queued_quota_hold",
-            )
-            self._log_action(
-                "prompt_enqueued",
-                tid=thread_id,
-                kind="prompt",
-                chars=len(prompt),
-                outcome="queued_quota_hold",
-                emit_trace=False,
             )
             notice_id = hold.get("notice_msg_id")
             if isinstance(notice_id, int):
@@ -963,22 +867,13 @@ class BridgeInboundMixin:
         state = self._get_topic_state(thread_id)
         if self.config.mid_turn_mode == "send-immediately" and state.turn_busy:
             if state.active_kind == "compact":
-                self.trace.log(
-                    "bridge",
+                self._log_action(
                     "prompt_enqueued",
                     tid=thread_id,
                     chars=len(prompt),
                     busy=state.turn_busy,
                     active_kind=state.active_kind,
                     action="queued_behind_compact",
-                )
-                self._log_action(
-                    "prompt_enqueued",
-                    tid=thread_id,
-                    kind="prompt",
-                    chars=len(prompt),
-                    outcome="queued_behind_compact",
-                    emit_trace=False,
                 )
                 await state.queue.put(
                     QueueItem(
@@ -998,22 +893,13 @@ class BridgeInboundMixin:
                 )
                 return
             if state.queue.has_kind("new"):
-                self.trace.log(
-                    "bridge",
+                self._log_action(
                     "prompt_enqueued",
                     tid=thread_id,
                     chars=len(prompt),
                     busy=state.turn_busy,
                     active_kind=state.active_kind,
                     action="queued_behind_new",
-                )
-                self._log_action(
-                    "prompt_enqueued",
-                    tid=thread_id,
-                    kind="prompt",
-                    chars=len(prompt),
-                    outcome="queued_behind_new",
-                    emit_trace=False,
                 )
                 await state.queue.put(
                     QueueItem(
@@ -1027,22 +913,13 @@ class BridgeInboundMixin:
                 )
                 self._sync_topic_queue(state)
                 return
-            self.trace.log(
-                "bridge",
+            self._log_action(
                 "prompt_enqueued",
                 tid=thread_id,
                 chars=len(prompt),
                 busy=state.turn_busy,
                 active_kind=state.active_kind,
                 action="steered",
-            )
-            self._log_action(
-                "prompt_enqueued",
-                tid=thread_id,
-                kind="prompt",
-                chars=len(prompt),
-                outcome="steered",
-                emit_trace=False,
             )
             state.steered = True
             await state.queue.put_before_compact(
@@ -1064,22 +941,13 @@ class BridgeInboundMixin:
             return
 
         waited = state.turn_busy or not state.queue.empty()
-        self.trace.log(
-            "bridge",
+        self._log_action(
             "prompt_enqueued",
             tid=thread_id,
             chars=len(prompt),
             busy=state.turn_busy,
             active_kind=state.active_kind,
             action="queued",
-        )
-        self._log_action(
-            "prompt_enqueued",
-            tid=thread_id,
-            kind="prompt",
-            chars=len(prompt),
-            outcome="queued" if waited else "started",
-            emit_trace=False,
         )
         await state.queue.put(
             QueueItem(

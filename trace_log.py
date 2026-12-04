@@ -13,12 +13,34 @@ from pathlib import Path
 from typing import Any
 
 
+_LOG_SKIP_FIELDS = frozenset({"preview"})
+
+
 def preview_text(text: str, limit: int = 120) -> str:
     """Collapse whitespace and cleanly truncate text for trace previews."""
     collapsed = " ".join(str(text).split())
     if len(collapsed) <= limit:
         return collapsed
     return collapsed[: max(0, limit - 1)].rstrip() + "…"
+
+
+def format_trace_fields(
+    *, tid: int | None = None, sid: str | None = None, **fields: Any
+) -> str:
+    """Format trace metadata fields as a compact, secret-free `key=value` string."""
+    parts: list[str] = []
+    if tid is not None:
+        parts.append(f"tid={tid}")
+    if sid is not None:
+        parts.append(f"sid={sid}")
+    for k, v in fields.items():
+        if v is None or k in _LOG_SKIP_FIELDS:
+            continue
+        if isinstance(v, str):
+            parts.append(f"{k}={preview_text(v, 120)!r}")
+        else:
+            parts.append(f"{k}={v}")
+    return " ".join(parts)
 
 
 class TraceLogger:
@@ -35,7 +57,6 @@ class TraceLogger:
         self.enabled: bool = self.path is not None
         self._lock = threading.Lock()
         self._handler: logging.handlers.RotatingFileHandler | None = None
-        self._logger: logging.Logger | None = None
 
         if self.path is not None:
             self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -51,14 +72,7 @@ class TraceLogger:
                 encoding="utf-8",
             )
             handler.setFormatter(logging.Formatter("%(message)s"))
-            logger = logging.getLogger(f"agy-bridge.trace.{id(self)}")
-            logger.setLevel(logging.INFO)
-            logger.propagate = False
-            for existing in list(logger.handlers):
-                logger.removeHandler(existing)
-            logger.addHandler(handler)
             self._handler = handler
-            self._logger = logger
 
     def log(
         self,
@@ -67,9 +81,17 @@ class TraceLogger:
         *,
         tid: int | None = None,
         sid: str | None = None,
+        logger: logging.Logger | None = None,
+        level: int = logging.INFO,
         **fields: Any,
     ) -> None:
-        """Append one structured JSONL event if tracing is enabled."""
+        """Append one structured JSONL event and optionally mirror it to a standard logger."""
+        if logger is not None:
+            detail = format_trace_fields(tid=tid, sid=sid, **fields)
+            if detail:
+                logger.log(level, "%s %s %s", src, event, detail)
+            else:
+                logger.log(level, "%s %s", src, event)
         if not self.enabled:
             return
         rec: dict[str, Any] = {
@@ -87,10 +109,12 @@ class TraceLogger:
                 rec[k] = v
         line = json.dumps(rec, ensure_ascii=False, default=str)
         with self._lock:
-            if self._logger is None or self._handler is None:
+            if self._handler is None:
                 return
             try:
-                self._logger.info(line)
+                self._handler.emit(
+                    logging.LogRecord("trace", logging.INFO, "", 0, line, (), None)
+                )
                 self._handler.flush()
             except Exception:
                 pass
@@ -99,12 +123,10 @@ class TraceLogger:
         """Flush and close the underlying rotating file handler."""
         with self._lock:
             self.enabled = False
-            if self._logger is not None and self._handler is not None:
+            if self._handler is not None:
                 try:
                     self._handler.flush()
                     self._handler.close()
                 except Exception:
                     pass
-                self._logger.removeHandler(self._handler)
-            self._handler = None
-            self._logger = None
+                self._handler = None

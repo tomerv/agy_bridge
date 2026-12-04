@@ -101,15 +101,21 @@ class BridgeCommandsMixin:
                 )
                 await self._finalize_quota_hold_notice(hold, resolved_note)
                 self._log_action(
-                    "cmd_new",
+                    "control_enqueued",
                     tid=tid,
+                    kind=kind,
                     action="cleared_quota_hold",
                     discarded=discarded,
                 )
             elif kind == "compact":
                 existing = list(self.store.list_topic_queues().get(tid, ()))
                 if any(item.get("kind") == "compact" for item in existing):
-                    self._log_action("cmd_compact", tid=tid, action="dedup_quota_hold")
+                    self._log_action(
+                        "control_enqueued",
+                        tid=tid,
+                        kind=kind,
+                        action="dedup_quota_hold",
+                    )
                     await self._send_plain(
                         tid,
                         "🗜 /compact is already queued while quota resets.",
@@ -131,7 +137,12 @@ class BridgeCommandsMixin:
                     }
                 )
                 self.store.set_topic_queue(tid, existing)
-                self._log_action("cmd_compact", tid=tid, action="queued_quota_hold")
+                self._log_action(
+                    "control_enqueued",
+                    tid=tid,
+                    kind=kind,
+                    action="queued_quota_hold",
+                )
                 await self._send_plain(
                     tid,
                     "🗜 Queued /compact — will run after quota resets.",
@@ -142,21 +153,13 @@ class BridgeCommandsMixin:
         state = self._get_topic_state(tid)
         if kind == "compact":
             if state.active_kind == "compact":
-                self.trace.log(
-                    "bridge",
+                self._log_action(
                     "control_enqueued",
                     tid=tid,
                     kind=kind,
                     busy=state.turn_busy,
                     active_kind=state.active_kind,
                     action="dedup_active",
-                )
-                self._log_action(
-                    f"cmd_{kind}",
-                    tid=tid,
-                    busy=state.turn_busy,
-                    action="dedup_active",
-                    emit_trace=False,
                 )
                 await self._send_plain(
                     tid,
@@ -165,21 +168,13 @@ class BridgeCommandsMixin:
                 )
                 return
             if state.queue.has_kind("compact"):
-                self.trace.log(
-                    "bridge",
+                self._log_action(
                     "control_enqueued",
                     tid=tid,
                     kind=kind,
                     busy=state.turn_busy,
                     active_kind=state.active_kind,
                     action="dedup_queued",
-                )
-                self._log_action(
-                    f"cmd_{kind}",
-                    tid=tid,
-                    busy=state.turn_busy,
-                    action="dedup_queued",
-                    emit_trace=False,
                 )
                 await self._send_plain(
                     tid,
@@ -189,21 +184,13 @@ class BridgeCommandsMixin:
                 return
         busy_or_queued = state.turn_busy or not state.queue.empty()
         ctrl_action = "queued" if busy_or_queued else "immediate"
-        self.trace.log(
-            "bridge",
+        self._log_action(
             "control_enqueued",
             tid=tid,
             kind=kind,
             busy=state.turn_busy,
             active_kind=state.active_kind,
             action=ctrl_action,
-        )
-        self._log_action(
-            f"cmd_{kind}",
-            tid=tid,
-            busy=state.turn_busy,
-            action=ctrl_action,
-            emit_trace=False,
         )
         await state.queue.put(QueueItem(kind=kind, thread_id=tid, text=arg))
         self._sync_topic_queue(state)
@@ -280,8 +267,7 @@ class BridgeCommandsMixin:
                 full_text=text,
                 sent_at=cmd_meta["sent_at"],
             )
-        self.trace.log("bridge", "unknown_command", tid=tid, command=cmd_base)
-        self._log_action("unknown_command", tid=tid, command=cmd_base, emit_trace=False)
+        self._log_action("unknown_command", tid=tid, command=cmd_base)
         cmd_lines = "\n".join(
             f"• <code>/{html.escape(c.command)}</code> — "
             f"{_BOT_COMMAND_HTML_DESCRIPTIONS.get(c.command, html.escape(c.description))}"
@@ -566,7 +552,6 @@ class BridgeCommandsMixin:
         await self._release_quota_hold(thread_id, reason="manual")
 
     async def _cmd_stop(self, thread_id: int, clear_queue: bool = False) -> None:
-        self.trace.log("bridge", "cmd_stop", tid=thread_id, clear_queue=clear_queue)
         if clear_queue:
             self._cancel_batch(("text", thread_id))
         hold = self.store.get_quota_hold(thread_id)
@@ -599,7 +584,6 @@ class BridgeCommandsMixin:
                         clear_queue=clear_queue,
                         outcome="quota_hold_disarmed",
                         cleared=0,
-                        emit_trace=False,
                     )
                     await self._send_plain(
                         thread_id,
@@ -613,7 +597,6 @@ class BridgeCommandsMixin:
                         clear_queue=clear_queue,
                         outcome="quota_hold_paused",
                         cleared=0,
-                        emit_trace=False,
                     )
                     await self._send_plain(
                         thread_id,
@@ -650,7 +633,6 @@ class BridgeCommandsMixin:
                     clear_queue=clear_queue,
                     outcome="quota_hold_cancelled",
                     cleared=cleared_q,
-                    emit_trace=False,
                 )
                 extra = f" (cleared {cleared_q} queued item(s))" if cleared_q else ""
                 await self._send_plain(thread_id, f"🛑 Cancelled quota hold{extra}.")
@@ -664,7 +646,6 @@ class BridgeCommandsMixin:
                 clear_queue=clear_queue,
                 outcome="idle",
                 cleared=0,
-                emit_trace=False,
             )
             await self._send_plain(thread_id, "Nothing is running in this topic.")
             return
@@ -684,7 +665,6 @@ class BridgeCommandsMixin:
                 clear_queue=clear_queue,
                 outcome="cancelled_active",
                 cleared=cleared,
-                emit_trace=False,
             )
             extra = f" (cleared {cleared} queued item(s))" if cleared else ""
             await self._send_plain(
@@ -700,7 +680,6 @@ class BridgeCommandsMixin:
                 clear_queue=clear_queue,
                 outcome="pending_cancel",
                 cleared=cleared,
-                emit_trace=False,
             )
             extra = f" (cleared {cleared} queued item(s))" if cleared else ""
             await self._send_plain(
@@ -713,7 +692,6 @@ class BridgeCommandsMixin:
                 clear_queue=clear_queue,
                 outcome="idle",
                 cleared=cleared,
-                emit_trace=False,
             )
             msg = f"Cleared {cleared} queued item(s)." if cleared else "Nothing is running in this topic."
             await self._send_plain(thread_id, msg)
