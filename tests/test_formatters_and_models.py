@@ -1,0 +1,375 @@
+"""Unit tests for formatters.py (status, usage, model selection, resolution)."""
+
+from __future__ import annotations
+
+import os
+import sys
+import tempfile
+import unittest
+from datetime import datetime, timezone
+from pathlib import Path
+
+BRIDGE_DIR = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(BRIDGE_DIR))
+
+from config import BridgeConfig  # noqa: E402
+from formatters import (  # noqa: E402
+    find_depleted_quota,
+    format_relative_reset,
+    format_reset_time,
+    format_size,
+    format_status_html,
+    format_usage_html,
+    format_weekly_reset,
+    progress_bar,
+    resolve_model_label,
+    select_default_model_from_usage,
+)
+
+
+class FormattersAndModelsTest(unittest.TestCase):
+    def _cfg(self, threshold: float = 20.0) -> BridgeConfig:
+        with tempfile.TemporaryDirectory() as td:
+            env = Path(td) / "bridge.env"
+            env.write_text(
+                "TELEGRAM_BOT_TOKEN=1:A\nALLOWED_USER_ID=1\nALLOWED_CHAT_ID=-1002\n",
+                encoding="utf-8",
+            )
+            saved = {k: os.environ.pop(k) for k in ("TELEGRAM_BOT_TOKEN", "ALLOWED_USER_ID", "ALLOWED_CHAT_ID") if k in os.environ}
+            try:
+                cfg = BridgeConfig.from_env(env_file=env, config_file=Path(td) / "missing.json")
+            finally:
+                os.environ.update(saved)
+        cfg.low_quota_threshold_percent = threshold
+        return cfg
+
+    def test_progress_bar_size_and_reset_time(self) -> None:
+        self.assertEqual(progress_bar(0, width=5), "░░░░░")
+        self.assertEqual(progress_bar(100, width=5), "▓▓▓▓▓")
+        self.assertEqual(progress_bar(50, width=4), "▓▓░░")
+        self.assertEqual(format_size(500), "500 B")
+        self.assertEqual(format_size(2048), "2.0 KB")
+        self.assertEqual(format_size(3 * 1024 * 1024), "3.0 MB")
+        self.assertEqual(format_reset_time(None), "—")
+        self.assertIn("UTC", format_reset_time("2026-11-30T20:48:41Z"))
+        self.assertEqual(format_reset_time("raw-string"), "raw-string")
+        same_day = datetime(2026, 11, 24, 10, 0, 0, tzinfo=timezone.utc)
+        self.assertEqual(
+            format_reset_time("2026-11-24T20:48:41Z", now=same_day, always_include_date=True),
+            "Nov 24 20:48 UTC",
+        )
+
+    def test_format_relative_reset(self) -> None:
+        now = datetime(2026, 11, 24, 19, 20, 0, tzinfo=timezone.utc)
+        self.assertEqual(format_relative_reset(None, now=now), "—")
+        self.assertEqual(format_relative_reset("raw-string", now=now), "raw-string")
+        self.assertEqual(format_relative_reset("2026-11-24T19:20:00Z", now=now), "soon")
+        self.assertEqual(format_relative_reset("2026-11-24T19:15:00Z", now=now), "soon")
+        self.assertEqual(format_relative_reset("2026-11-24T19:20:30Z", now=now), "in <1m")
+        self.assertEqual(format_relative_reset("2026-11-24T20:05:00Z", now=now), "in 45m")
+        self.assertEqual(format_relative_reset("2026-11-24T23:56:00Z", now=now), "in 4h 36m")
+        self.assertEqual(format_relative_reset("2026-11-25T00:20:00Z", now=now), "in 5h")
+
+    def test_format_status_html_sections_and_clean_labels(self) -> None:
+        idle_html = format_status_html(
+            label="General",
+            uptime="2h 5m",
+            cpu_pct=12.0,
+            load_str="0.10, 0.20, 0.30",
+            mem_used_gib=4.0,
+            mem_total_gib=16.0,
+            mem_pct=25.0,
+            busy_seconds=None,
+            queue_depth=0,
+            active_topics=0,
+            model_label="Orchestrator: Neon High + Hydrogen High",
+            workspace="/home/agy/workspaces/general",
+            conv_id=None,
+        )
+        self.assertIn("📊 Status — General", idle_html)
+        self.assertIn("🖥 System", idle_html)
+        self.assertIn("💬 Topic", idle_html)
+        self.assertIn("🟢 Idle", idle_html)
+        self.assertIn("<i>none yet</i>", idle_html)
+
+        busy_html = format_status_html(
+            label="Coding",
+            uptime="1d 2h 5m",
+            cpu_pct=50.0,
+            load_str="1.0, 1.0, 1.0",
+            mem_used_gib=8.0,
+            mem_total_gib=16.0,
+            mem_pct=50.0,
+            busy_seconds=18,
+            queue_depth=2,
+            active_topics=1,
+            model_label="Claude Opus 5.5 (High)",
+            workspace="/home/agy/workspaces/topic_42",
+            conv_id="conv-123",
+        )
+        self.assertIn("🟡 Busy (18s)", busy_html)
+        self.assertIn("<code>conv-123</code>", busy_html)
+
+    def test_format_usage_html(self) -> None:
+        now = datetime(2026, 11, 24, 19, 20, 22, tzinfo=timezone.utc)
+        usage = {
+            "groups": [
+                {
+                    "name": "Gemini Models",
+                    "five_hour_pct": 15.0,
+                    "five_hour_reset": "2026-11-24T23:56:22Z",
+                    "weekly_pct": 92.0,
+                    "weekly_reset": "2026-11-24T20:48:41Z",
+                },
+                {
+                    "name": "Claude and GPT models",
+                    "five_hour_pct": 100.0,
+                    "five_hour_reset": "2026-11-25T00:19:55Z",
+                    "weekly_pct": 100.0,
+                    "weekly_reset": "2026-12-01T19:19:55Z",
+                },
+            ]
+        }
+        rendered = format_usage_html(usage, threshold=20.0, now=now)
+        self.assertIn("📈 Model Quota Usage", rendered)
+        self.assertIn("Gemini Models</b>\n", rendered)
+        self.assertIn("  • <b>5h:</b> <b>15%</b> ⚠️\n    <code>▓▓░░░░░░░░</code>\n    resets in 4h 36m", rendered)
+        self.assertIn("  • <b>Weekly:</b> <b>92%</b>\n    <code>▓▓▓▓▓▓▓▓▓░</code>\n    resets in 1h 28m", rendered)
+        self.assertIn("Claude and GPT models</b>\n", rendered)
+        self.assertIn("    resets Dec 01 19:19 UTC", rendered)
+        self.assertEqual(format_weekly_reset(None, now=now), "—")
+        self.assertEqual(format_weekly_reset("bad", now=now), "bad")
+
+    def test_format_usage_html_warning_placement_and_100pct_reset_suppression(self) -> None:
+        now = datetime(2026, 12, 1, 7, 32, 1, tzinfo=timezone.utc)
+        usage = {
+            "groups": [
+                {
+                    "name": "Claude and GPT models",
+                    "five_hour_pct": 100.0,
+                    "five_hour_reset": "1970-01-01T00:00:00Z",
+                    "weekly_pct": 18.0,
+                    "weekly_reset": "2026-12-01T21:07:12Z",
+                },
+                {
+                    "name": "Zero With Past Reset",
+                    "five_hour_pct": 0.0,
+                    "five_hour_reset": "2026-12-01T07:30:00Z",
+                    "weekly_pct": 100.0,
+                    "weekly_reset": "2026-12-01T07:32:01Z",
+                },
+                {
+                    "name": "Full With Future Reset",
+                    "five_hour_pct": 100.0,
+                    "five_hour_reset": "2026-12-01T10:32:01Z",
+                },
+            ]
+        }
+        rendered = format_usage_html(usage, threshold=20.0, now=now)
+        self.assertIn(
+            "<b>Claude and GPT models</b>\n"
+            "  • <b>5h:</b> <b>100%</b>\n"
+            "    <code>▓▓▓▓▓▓▓▓▓▓</code>\n"
+            "  • <b>Weekly:</b> <b>18%</b> ⚠️\n"
+            "    <code>▓▓░░░░░░░░</code>\n"
+            "    resets in 13h 35m",
+            rendered,
+        )
+        self.assertIn(
+            "<b>Zero With Past Reset</b>\n"
+            "  • <b>5h:</b> <b>0%</b> ⚠️\n"
+            "    <code>░░░░░░░░░░</code>\n"
+            "    resets soon\n"
+            "  • <b>Weekly:</b> <b>100%</b>\n"
+            "    <code>▓▓▓▓▓▓▓▓▓▓</code>",
+            rendered,
+        )
+        self.assertFalse(
+            rendered.split("<b>Zero With Past Reset</b>")[1].split("<b>Full With Future Reset</b>")[0].rstrip().endswith("resets soon")
+        )
+        self.assertIn(
+            "<b>Full With Future Reset</b>\n"
+            "  • <b>5h:</b> <b>100%</b>\n"
+            "    <code>▓▓▓▓▓▓▓▓▓▓</code>\n"
+            "    resets in 3h",
+            rendered,
+        )
+
+    def test_select_default_model_from_usage_thresholds(self) -> None:
+        cfg = self._cfg(threshold=20.0)
+        healthy = {"groups": [{"name": "Gemini Models", "five_hour_pct": 25.0, "weekly_pct": 90.0}]}
+        spec, reason = select_default_model_from_usage(cfg, healthy)
+        self.assertEqual(spec["preset"], "orchestrator-neon-medium-hydrogen-medium")
+        self.assertIsNone(reason)
+
+        low_5h = {"groups": [{"name": "Gemini Models", "five_hour_pct": 19.0, "weekly_pct": 90.0}]}
+        spec, reason = select_default_model_from_usage(cfg, low_5h)
+        self.assertEqual(spec["preset"], "orchestrator-opus-high-sonnet-medium")
+        self.assertIn("5h 19%", reason or "")
+
+        low_wk = {"groups": [{"name": "Gemini Models", "five_hour_pct": 80.0, "weekly_pct": 10.0}]}
+        spec, reason = select_default_model_from_usage(cfg, low_wk)
+        self.assertEqual(spec["preset"], "orchestrator-opus-high-sonnet-medium")
+        self.assertIn("weekly 10%", reason or "")
+
+        cfg_30 = self._cfg(threshold=30.0)
+        spec, reason = select_default_model_from_usage(cfg_30, healthy)
+        self.assertEqual(spec["preset"], "orchestrator-opus-high-sonnet-medium")
+
+    def test_resolve_model_label(self) -> None:
+        models = [
+            ("gemini-4-neon-high", "Gemini 4 Neon (High)"),
+            ("gemini-4-neon-low", "Gemini 4 Neon (Low)"),
+            ("claude-opus-5-5-high", "Claude Opus 5.5 (High)"),
+        ]
+        self.assertEqual(resolve_model_label("claude-opus-5-5-high", models), ("claude-opus-5-5-high", "Claude Opus 5.5 (High)"))
+        self.assertEqual(resolve_model_label("Gemini 4 Neon (High)", models), ("gemini-4-neon-high", "Gemini 4 Neon (High)"))
+        self.assertEqual(resolve_model_label("opus 5.5 high", models), ("claude-opus-5-5-high", "Claude Opus 5.5 (High)"))
+        # Ambiguous substring returns None
+        self.assertIsNone(resolve_model_label("gemini-4-neon", models))
+
+    def test_find_depleted_quota(self) -> None:
+        healthy = {
+            "groups": [
+                {
+                    "name": "Gemini Models",
+                    "description": "Gemini 4 Neon",
+                    "five_hour_pct": 84.0,
+                    "five_hour_reset": "2026-11-27T22:22:59Z",
+                    "weekly_pct": 41.0,
+                    "weekly_reset": "2026-12-03T07:34:04Z",
+                }
+            ]
+        }
+        self.assertIsNone(find_depleted_quota(healthy, {"quota_group": "Gemini Models"}))
+
+        five_h_zero = {
+            "groups": [
+                {
+                    "name": "Gemini Models",
+                    "description": "Orchestrator (Neon)",
+                    "five_hour_pct": 0.0,
+                    "five_hour_reset": "2026-11-27T22:22:59Z",
+                    "weekly_pct": 45.0,
+                    "weekly_reset": "2026-12-03T07:34:04Z",
+                }
+            ]
+        }
+        res_5h = find_depleted_quota(five_h_zero, {"quota_group": "Gemini Models"})
+        self.assertIsNotNone(res_5h)
+        assert res_5h is not None
+        self.assertEqual(res_5h["buckets"], ["5h"])
+        self.assertEqual(res_5h["reset_iso"], "2026-11-27T22:22:59Z")
+
+        both_zero = {
+            "groups": [
+                {
+                    "name": "Claude and GPT models",
+                    "description": "Claude Opus 5.5",
+                    "five_hour_pct": 0.0,
+                    "five_hour_reset": "1970-01-01T00:00:00Z",
+                    "weekly_pct": 0.0,
+                    "weekly_reset": "2026-12-01T21:07:12Z",
+                }
+            ]
+        }
+        # Inference from model slug when quota_group omitted, ignoring 1970 placeholder
+        res_infer = find_depleted_quota(
+            both_zero, {"model": "claude-opus-5-5-high", "label": "Claude Opus 5.5"}
+        )
+        self.assertIsNotNone(res_infer)
+        assert res_infer is not None
+        self.assertEqual(res_infer["group"], "Claude and GPT models")
+        self.assertEqual(res_infer["buckets"], ["5h", "weekly"])
+        self.assertEqual(res_infer["reset_iso"], "2026-12-01T21:07:12Z")
+
+        epoch_only = {
+            "groups": [
+                {
+                    "name": "Gemini Models",
+                    "five_hour_pct": 0.0,
+                    "five_hour_reset": "1970-01-01T00:00:00Z",
+                    "weekly_pct": 50.0,
+                }
+            ]
+        }
+        res_epoch = find_depleted_quota(epoch_only, {"quota_group": "Gemini Models"})
+        self.assertIsNotNone(res_epoch)
+        assert res_epoch is not None
+        self.assertIsNone(res_epoch["reset_ts"])
+
+    def test_format_usage_html_and_quota_helpers_handle_disabled_buckets(self) -> None:
+        now = datetime(2026, 12, 1, 14, 23, 0, tzinfo=timezone.utc)
+        usage = {
+            "groups": [
+                {
+                    "name": "Gemini Models",
+                    "five_hour_pct": 0.0,
+                    "five_hour_disabled": True,
+                    "five_hour_reset": None,
+                    "weekly_pct": 76.0,
+                    "weekly_disabled": False,
+                    "weekly_reset": "2026-12-08T06:24:37Z",
+                },
+                {
+                    "name": "Claude and GPT models",
+                    "five_hour_pct": 100.0,
+                    "five_hour_disabled": True,
+                    "five_hour_reset": None,
+                    "weekly_pct": 0.0,
+                    "weekly_disabled": False,
+                    "weekly_reset": "2026-12-01T21:07:12Z",
+                },
+                {
+                    "name": "Weekly Disabled Group",
+                    "five_hour_pct": 85.0,
+                    "five_hour_disabled": False,
+                    "five_hour_reset": "2026-12-01T18:23:00Z",
+                    "weekly_pct": 0.0,
+                    "weekly_disabled": True,
+                    "weekly_reset": None,
+                },
+            ]
+        }
+        rendered = format_usage_html(usage, threshold=20.0, now=now)
+        self.assertIn(
+            "<b>Gemini Models</b>\n"
+            "  • <b>5h:</b> <i>disabled</i>\n"
+            "  • <b>Weekly:</b> <b>76%</b>\n"
+            "    <code>▓▓▓▓▓▓▓▓░░</code>\n"
+            "    resets Dec 08 06:24 UTC",
+            rendered,
+        )
+        self.assertIn(
+            "<b>Claude and GPT models</b>\n"
+            "  • <b>5h:</b> <i>disabled</i>\n"
+            "  • <b>Weekly:</b> <b>0%</b> ⚠️\n"
+            "    <code>░░░░░░░░░░</code>\n"
+            "    resets in 6h 44m",
+            rendered,
+        )
+        self.assertIn(
+            "<b>Weekly Disabled Group</b>\n"
+            "  • <b>5h:</b> <b>85%</b>\n"
+            "    <code>▓▓▓▓▓▓▓▓░░</code>\n"
+            "    resets in 4h\n"
+            "  • <b>Weekly:</b> <i>disabled</i>",
+            rendered,
+        )
+        self.assertNotIn("resets —", rendered)
+
+        cfg = self._cfg(threshold=20.0)
+        spec, reason = select_default_model_from_usage(cfg, usage)
+        self.assertEqual(spec["preset"], "orchestrator-neon-medium-hydrogen-medium")
+        self.assertIsNone(reason)
+
+        self.assertIsNone(find_depleted_quota(usage, {"quota_group": "Gemini Models"}))
+        res_3p = find_depleted_quota(usage, {"quota_group": "Claude and GPT models"})
+        self.assertIsNotNone(res_3p)
+        assert res_3p is not None
+        self.assertEqual(res_3p["buckets"], ["weekly"])
+        self.assertIsNone(find_depleted_quota(usage, {"quota_group": "Weekly Disabled Group"}))
+
+
+if __name__ == "__main__":
+    unittest.main()

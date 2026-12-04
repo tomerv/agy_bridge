@@ -1,0 +1,323 @@
+"""Formatting helpers and quota/model selection logic for Telegram replies."""
+
+from __future__ import annotations
+
+import html
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+from config import BridgeConfig
+
+
+def progress_bar(pct: float, width: int = 10) -> str:
+    """Render a compact Unicode bar for 0..100 percentages."""
+    clamped = max(0.0, min(100.0, pct))
+    filled = int(round((clamped / 100.0) * width))
+    return ("▓" * filled) + ("░" * (width - filled))
+
+
+def format_size(num_bytes: int) -> str:
+    """Format byte counts cleanly for Telegram display."""
+    if num_bytes < 1024:
+        return f"{num_bytes} B"
+    if num_bytes < 1024 * 1024:
+        return f"{num_bytes / 1024:.1f} KB"
+    return f"{num_bytes / (1024 * 1024):.1f} MB"
+
+
+def read_uptime_str() -> str:
+    """Read Linux host uptime from /proc/uptime."""
+    try:
+        raw = Path("/proc/uptime").read_text(encoding="utf-8").split()[0]
+        secs = int(float(raw))
+    except Exception:
+        return "unknown"
+    days, rem = divmod(secs, 86400)
+    hours, rem = divmod(rem, 3600)
+    mins, _ = divmod(rem, 60)
+    parts: list[str] = []
+    if days:
+        parts.append(f"{days}d")
+    if hours or days:
+        parts.append(f"{hours}h")
+    parts.append(f"{mins}m")
+    return " ".join(parts)
+
+
+def _parse_iso_utc(iso_str: str | None) -> datetime | None:
+    """Parse an ISO-8601 timestamp string into a UTC-aware datetime."""
+    if not iso_str:
+        return None
+    try:
+        dt = datetime.fromisoformat(iso_str)
+    except ValueError:
+        return None
+    return dt.astimezone(timezone.utc) if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+
+
+def format_relative_reset(iso_str: str | None, now: datetime | None = None) -> str:
+    """Format an ISO-8601 UTC timestamp as remaining time (e.g. 'in 4h 36m')."""
+    if not iso_str:
+        return "—"
+    dt = _parse_iso_utc(iso_str)
+    if dt is None:
+        return str(iso_str)
+    ref = now if now is not None else datetime.now(timezone.utc)
+    delta_seconds = int((dt - ref).total_seconds())
+    if delta_seconds <= 0:
+        return "soon"
+    if delta_seconds < 60:
+        return "in <1m"
+    total_mins = max(1, (delta_seconds + 30) // 60)
+    hours, mins = divmod(total_mins, 60)
+    if hours > 0 and mins > 0:
+        return f"in {hours}h {mins}m"
+    if hours > 0:
+        return f"in {hours}h"
+    return f"in {mins}m"
+
+
+def format_reset_time(
+    iso_str: str | None,
+    now: datetime | None = None,
+    always_include_date: bool = False,
+) -> str:
+    """Format an ISO-8601 UTC timestamp into a concise human-readable string."""
+    if not iso_str:
+        return "—"
+    dt = _parse_iso_utc(iso_str)
+    if dt is None:
+        return str(iso_str)
+    ref = now if now is not None else datetime.now(timezone.utc)
+    if not always_include_date and dt.date() == ref.date():
+        return dt.strftime("%H:%M UTC")
+    return dt.strftime("%b %d %H:%M UTC")
+
+
+def format_weekly_reset(iso_str: str | None, now: datetime | None = None) -> str:
+    """Format weekly reset: relative hours/minutes if < 1 day away, otherwise date+time."""
+    if not iso_str:
+        return "—"
+    dt = _parse_iso_utc(iso_str)
+    if dt is None:
+        return str(iso_str)
+    ref = now if now is not None else datetime.now(timezone.utc)
+    if (dt - ref).total_seconds() < 86400:
+        return format_relative_reset(iso_str, now=ref)
+    return format_reset_time(iso_str, now=ref, always_include_date=True)
+
+
+def format_status_html(
+    *,
+    label: str,
+    uptime: str,
+    cpu_pct: float,
+    load_str: str,
+    mem_used_gib: float,
+    mem_total_gib: float,
+    mem_pct: float,
+    busy_seconds: int | None,
+    queue_depth: int,
+    active_topics: int,
+    model_label: str,
+    workspace: str | Path,
+    conv_id: str | None,
+) -> str:
+    """Render a clean, structured Telegram HTML message for /status."""
+    state_badge = (
+        f"🟡 Busy ({busy_seconds}s)" if busy_seconds is not None else "🟢 Idle"
+    )
+    conv_display = f"<code>{html.escape(conv_id)}</code>" if conv_id else "<i>none yet</i>"
+    ram_bar = progress_bar(mem_pct, width=8)
+    lines = [
+        f"<b>📊 Status — {html.escape(label)}</b>",
+        "",
+        "<b>🖥 System</b>",
+        f"  • <b>Uptime:</b> {html.escape(uptime)}",
+        f"  • <b>CPU:</b> {cpu_pct:.0f}% (load <code>{html.escape(load_str)}</code>)",
+        f"  • <b>RAM:</b> <code>{ram_bar}</code> {mem_used_gib:.1f}/{mem_total_gib:.1f} GiB ({mem_pct:.0f}%)",
+        "",
+        "<b>💬 Topic</b>",
+        f"  • <b>State:</b> {state_badge} · Queue: {queue_depth} · Active: {active_topics}",
+        f"  • <b>Model:</b> {html.escape(model_label)}",
+        f"  • <b>Workspace:</b> <code>{html.escape(str(workspace))}</code>",
+        f"  • <b>Session:</b> {conv_display}",
+    ]
+    return "\n".join(lines)
+
+
+def _should_omit_reset_line(
+    pct: float, reset_iso: str | None, ref: datetime
+) -> bool:
+    """Suppress 'resets soon' when a bucket is at 100% and reset_time is now or in the past."""
+    if round(pct) < 100:
+        return False
+    dt = _parse_iso_utc(reset_iso)
+    if dt is None:
+        return False
+    return int((dt - ref).total_seconds()) <= 0
+
+
+def format_usage_html(
+    usage: dict[str, Any], threshold: float, now: datetime | None = None
+) -> str:
+    """Render a clean Telegram HTML summary for /usage (without auto-selection footer)."""
+    ref = now if now is not None else datetime.now(timezone.utc)
+    lines = ["<b>📈 Model Quota Usage</b>"]
+    for grp in usage.get("groups") or []:
+        name = str(grp.get("name") or "Unknown")
+        five_h = grp.get("five_hour_pct")
+        weekly = grp.get("weekly_pct")
+        five_disabled = bool(grp.get("five_hour_disabled"))
+        week_disabled = bool(grp.get("weekly_disabled"))
+        five_reset_iso = grp.get("five_hour_reset")
+        week_reset_iso = grp.get("weekly_reset")
+
+        lines.append(f"\n<b>{html.escape(name)}</b>")
+
+        if five_disabled:
+            lines.append("  • <b>5h:</b> <i>disabled</i>")
+        elif five_h is not None:
+            five_warn = " ⚠️" if five_h < threshold else ""
+            lines.append(f"  • <b>5h:</b> <b>{five_h:.0f}%</b>{five_warn}")
+            lines.append(f"    <code>{progress_bar(five_h)}</code>")
+            if not _should_omit_reset_line(five_h, five_reset_iso, ref):
+                five_rst = format_relative_reset(five_reset_iso, now=ref)
+                lines.append(f"    resets {html.escape(five_rst)}")
+        if week_disabled:
+            lines.append("  • <b>Weekly:</b> <i>disabled</i>")
+        elif weekly is not None:
+            week_warn = " ⚠️" if weekly < threshold else ""
+            lines.append(f"  • <b>Weekly:</b> <b>{weekly:.0f}%</b>{week_warn}")
+            lines.append(f"    <code>{progress_bar(weekly)}</code>")
+            if not _should_omit_reset_line(weekly, week_reset_iso, ref):
+                week_rst = format_weekly_reset(week_reset_iso, now=ref)
+                lines.append(f"    resets {html.escape(week_rst)}")
+    return "\n".join(lines)
+
+
+def select_default_model_from_usage(
+    config: BridgeConfig, usage: dict[str, Any]
+) -> tuple[dict[str, Any], str | None]:
+    """Choose default or fallback Orchestrator preset based on primary group quota."""
+    default_spec = config.preset_spec(config.default_preset)
+    fallback_spec = config.preset_spec(config.fallback_preset)
+    threshold = config.low_quota_threshold_percent
+
+    for grp in usage.get("groups") or []:
+        if grp.get("name", "").casefold() == config.primary_group_name.casefold():
+            five_h = grp.get("five_hour_pct")
+            weekly = grp.get("weekly_pct")
+            low_parts: list[str] = []
+            if five_h is not None and not grp.get("five_hour_disabled") and five_h < threshold:
+                low_parts.append(f"5h {five_h:.0f}%")
+            if weekly is not None and not grp.get("weekly_disabled") and weekly < threshold:
+                low_parts.append(f"weekly {weekly:.0f}%")
+            if low_parts:
+                reason = (
+                    f"{grp['name']} quota low ({', '.join(low_parts)} < {threshold:.0f}%)"
+                )
+                return fallback_spec, reason
+            return default_spec, None
+    return default_spec, None
+
+
+def resolve_model_label(
+    query: str, models: list[tuple[str, str]]
+) -> tuple[str, str] | None:
+    """Resolve a user model query (slug, label, or unique token match) to (slug, label)."""
+    q = query.strip().casefold()
+    if not q:
+        return None
+    for slug, label in models:
+        if slug.casefold() == q or label.casefold() == q:
+            return slug, label
+    substr_matches = [
+        (slug, label)
+        for slug, label in models
+        if q in slug.casefold() or q in label.casefold()
+    ]
+    if len(substr_matches) == 1:
+        return substr_matches[0]
+    tokens = q.split()
+    if len(tokens) > 1:
+        tok_matches = [
+            (slug, label)
+            for slug, label in models
+            if all(t in f"{slug} {label}".casefold() for t in tokens)
+        ]
+        if len(tok_matches) == 1:
+            return tok_matches[0]
+    return None
+
+
+def find_depleted_quota(
+    usage: dict[str, Any],
+    model_spec: dict[str, Any] | None = None,
+    *,
+    depleted_pct_threshold: float = 0.5,
+) -> dict[str, Any] | None:
+    """Inspect `/usage` group buckets and return the depleted quota group and latest reset."""
+    groups = [g for g in (usage.get("groups") or []) if isinstance(g, dict)]
+    if not groups:
+        return None
+
+    target_group = str((model_spec or {}).get("quota_group") or "").strip().casefold()
+    pool: list[dict[str, Any]] = []
+    if target_group:
+        pool = [
+            g
+            for g in groups
+            if str(g.get("name") or "").strip().casefold() == target_group
+        ]
+    elif model_spec:
+        hint = f"{model_spec.get('model') or ''} {model_spec.get('label') or ''}".casefold()
+        raw_label = str(model_spec.get("label") or "").strip().casefold()
+        if any(k in hint for k in ("claude", "gpt", "opus", "sonnet")):
+            pool = [
+                g
+                for g in groups
+                if "claude" in str(g.get("name") or "").casefold()
+                or "gpt" in str(g.get("name") or "").casefold()
+            ]
+        elif any(k in hint for k in ("gemini", "orchestrator")):
+            pool = [g for g in groups if "gemini" in str(g.get("name") or "").casefold()]
+        if not pool and raw_label:
+            pool = [
+                g
+                for g in groups
+                if raw_label in str(g.get("description") or "").casefold()
+            ]
+    if not pool:
+        pool = groups
+
+    for grp in pool:
+        depleted_names: list[str] = []
+        valid_resets: list[tuple[float, str]] = []
+        for label, pct_k, rst_k, dis_k in (
+            ("5h", "five_hour_pct", "five_hour_reset", "five_hour_disabled"),
+            ("weekly", "weekly_pct", "weekly_reset", "weekly_disabled"),
+        ):
+            if grp.get(dis_k):
+                continue
+            pct = grp.get(pct_k)
+            if pct is None or float(pct) > depleted_pct_threshold:
+                continue
+            depleted_names.append(label)
+            raw_iso = grp.get(rst_k)
+            dt = _parse_iso_utc(str(raw_iso) if raw_iso else None)
+            if dt is not None and dt.year > 1970:
+                valid_resets.append((dt.timestamp(), str(raw_iso)))
+        if depleted_names:
+            chosen_ts: float | None = None
+            chosen_iso: str | None = None
+            if valid_resets:
+                chosen_ts, chosen_iso = max(valid_resets, key=lambda pair: pair[0])
+            return {
+                "group": str(grp.get("name") or "Unknown"),
+                "buckets": depleted_names,
+                "reset_iso": chosen_iso,
+                "reset_ts": chosen_ts,
+            }
+    return None
