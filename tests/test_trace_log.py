@@ -291,6 +291,8 @@ class BridgeStatusTraceTest(unittest.IsolatedAsyncioTestCase):
 
             try:
                 with (
+                    mock.patch("status_updater.send_message_safe", side_effect=fake_send),
+                    mock.patch("status_updater.edit_message_safe", new=mock.AsyncMock(return_value=True)),
                     mock.patch("bridge.send_message_safe", side_effect=fake_send),
                     mock.patch("bridge.edit_message_safe", new=mock.AsyncMock(return_value=True)),
                     mock.patch.object(

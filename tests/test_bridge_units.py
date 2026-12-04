@@ -245,11 +245,11 @@ class DeliverFinalMessageTest(unittest.IsolatedAsyncioTestCase):
         try:
             with (
                 mock.patch(
-                    "bridge.send_message_safe",
+                    "status_updater.send_message_safe",
                     new=mock.AsyncMock(return_value=SimpleNamespace(message_id=401)),
                 ) as send_mock,
                 mock.patch(
-                    "bridge.edit_message_safe",
+                    "status_updater.edit_message_safe",
                     new=mock.AsyncMock(return_value=True),
                 ) as edit_mock,
             ):
@@ -303,8 +303,8 @@ class DeliverFinalMessageTest(unittest.IsolatedAsyncioTestCase):
 
         try:
             with (
-                mock.patch("bridge.send_message_safe", side_effect=fake_send),
-                mock.patch("bridge.edit_message_safe", side_effect=slow_edit),
+                mock.patch("status_updater.send_message_safe", side_effect=fake_send),
+                mock.patch("status_updater.edit_message_safe", side_effect=slow_edit),
                 mock.patch.object(
                     type(self.bridge.app.bot),
                     "delete_message",
@@ -353,8 +353,8 @@ class DeliverFinalMessageTest(unittest.IsolatedAsyncioTestCase):
             return SimpleNamespace(message_id=777)
 
         with (
-            mock.patch("bridge.send_message_safe", side_effect=slow_initial_send),
-            mock.patch("bridge.edit_message_safe", new=mock.AsyncMock(return_value=True)),
+            mock.patch("status_updater.send_message_safe", side_effect=slow_initial_send),
+            mock.patch("status_updater.edit_message_safe", new=mock.AsyncMock(return_value=True)),
         ):
             await updater2.on_progress("Starting...")
             await send_started.wait()
@@ -381,8 +381,8 @@ class DeliverFinalMessageTest(unittest.IsolatedAsyncioTestCase):
 
         try:
             with (
-                mock.patch("bridge.send_message_safe", side_effect=fake_send),
-                mock.patch("bridge.edit_message_safe", side_effect=fast_edit),
+                mock.patch("status_updater.send_message_safe", side_effect=fake_send),
+                mock.patch("status_updater.edit_message_safe", side_effect=fast_edit),
                 mock.patch.object(
                     type(self.bridge.app.bot),
                     "send_chat_action",
@@ -459,7 +459,7 @@ class DeliverFinalMessageTest(unittest.IsolatedAsyncioTestCase):
 
             try:
                 with (
-                    mock.patch("bridge.send_message_safe", side_effect=send_gen),
+                    mock.patch("status_updater.send_message_safe", side_effect=send_gen),
                     mock.patch.object(
                         type(bridge2.app.bot),
                         "send_chat_action",
@@ -511,7 +511,7 @@ class DeliverFinalMessageTest(unittest.IsolatedAsyncioTestCase):
 
             try:
                 with (
-                    mock.patch("bridge.send_message_safe", side_effect=send_re),
+                    mock.patch("status_updater.send_message_safe", side_effect=send_re),
                     mock.patch.object(
                         type(bridge2.app.bot),
                         "delete_message",
@@ -548,7 +548,7 @@ class DeliverFinalMessageTest(unittest.IsolatedAsyncioTestCase):
             try:
                 with (
                     mock.patch(
-                        "bridge.send_message_safe",
+                        "status_updater.send_message_safe",
                         new=mock.AsyncMock(return_value=SimpleNamespace(message_id=1101)),
                     ),
                     mock.patch.object(
@@ -579,7 +579,7 @@ class DeliverFinalMessageTest(unittest.IsolatedAsyncioTestCase):
             try:
                 with (
                     mock.patch(
-                        "bridge.send_message_safe",
+                        "status_updater.send_message_safe",
                         new=mock.AsyncMock(return_value=SimpleNamespace(message_id=1201)),
                     ),
                     mock.patch.object(
@@ -880,8 +880,8 @@ class DeliverFinalMessageTest(unittest.IsolatedAsyncioTestCase):
                 "get_usage",
                 new=mock.AsyncMock(return_value=healthy_usage),
             ),
-            mock.patch("bridge.send_message_safe", side_effect=_fake_send) as send_mock,
-            mock.patch("bridge.edit_message_safe", side_effect=_fake_edit) as edit_mock,
+            mock.patch("bridge_commands.send_message_safe", side_effect=_fake_send) as send_mock,
+            mock.patch("bridge_commands.edit_message_safe", side_effect=_fake_edit) as edit_mock,
         ):
             await self.bridge._cmd_usage(42)
 
@@ -908,11 +908,11 @@ class DeliverFinalMessageTest(unittest.IsolatedAsyncioTestCase):
                 new=mock.AsyncMock(side_effect=RuntimeError("boom")),
             ),
             mock.patch(
-                "bridge.send_message_safe",
+                "bridge_commands.send_message_safe",
                 new=mock.AsyncMock(return_value=SimpleNamespace(message_id=502)),
             ),
             mock.patch(
-                "bridge.edit_message_safe",
+                "bridge_commands.edit_message_safe",
                 new=mock.AsyncMock(return_value=SimpleNamespace(message_id=502)),
             ) as err_edit_mock,
         ):
@@ -937,11 +937,11 @@ class DeliverFinalMessageTest(unittest.IsolatedAsyncioTestCase):
                 new=mock.AsyncMock(return_value=healthy_usage),
             ),
             mock.patch(
-                "bridge.send_message_safe",
+                "bridge_commands.send_message_safe",
                 new=mock.AsyncMock(return_value=SimpleNamespace(message_id=503)),
             ),
             mock.patch(
-                "bridge.edit_message_safe",
+                "bridge_commands.edit_message_safe",
                 new=mock.AsyncMock(side_effect=RuntimeError("deleted")),
             ),
             mock.patch.object(self.bridge, "_send_html", new=mock.AsyncMock()) as fb_html,
@@ -959,11 +959,11 @@ class DeliverFinalMessageTest(unittest.IsolatedAsyncioTestCase):
                 new=mock.AsyncMock(side_effect=RuntimeError("boom2")),
             ),
             mock.patch(
-                "bridge.send_message_safe",
+                "bridge_commands.send_message_safe",
                 new=mock.AsyncMock(return_value=SimpleNamespace(message_id=504)),
             ),
             mock.patch(
-                "bridge.edit_message_safe",
+                "bridge_commands.edit_message_safe",
                 new=mock.AsyncMock(side_effect=RuntimeError("deleted")),
             ),
             mock.patch.object(self.bridge, "_send_html", new=mock.AsyncMock()) as fb_html2,
@@ -981,10 +981,10 @@ class DeliverFinalMessageTest(unittest.IsolatedAsyncioTestCase):
                 new=mock.AsyncMock(return_value=healthy_usage),
             ),
             mock.patch(
-                "bridge.send_message_safe",
+                "bridge_commands.send_message_safe",
                 new=mock.AsyncMock(side_effect=RuntimeError("net err")),
             ),
-            mock.patch("bridge.edit_message_safe", new=mock.AsyncMock()) as ph_fail_edit,
+            mock.patch("bridge_commands.edit_message_safe", new=mock.AsyncMock()) as ph_fail_edit,
             mock.patch.object(self.bridge, "_send_html", new=mock.AsyncMock()) as ph_fail_html,
         ):
             await self.bridge._cmd_usage(42)
@@ -1000,11 +1000,11 @@ class DeliverFinalMessageTest(unittest.IsolatedAsyncioTestCase):
                 new=mock.AsyncMock(side_effect=asyncio.TimeoutError()),
             ),
             mock.patch(
-                "bridge.send_message_safe",
+                "bridge_commands.send_message_safe",
                 new=mock.AsyncMock(return_value=SimpleNamespace(message_id=505)),
             ),
             mock.patch(
-                "bridge.edit_message_safe",
+                "bridge_commands.edit_message_safe",
                 new=mock.AsyncMock(return_value=SimpleNamespace(message_id=505)),
             ) as bare_err_edit_mock,
         ):
@@ -1024,11 +1024,11 @@ class DeliverFinalMessageTest(unittest.IsolatedAsyncioTestCase):
                 ),
             ),
             mock.patch(
-                "bridge.send_message_safe",
+                "bridge_commands.send_message_safe",
                 new=mock.AsyncMock(return_value=SimpleNamespace(message_id=506)),
             ),
             mock.patch(
-                "bridge.edit_message_safe",
+                "bridge_commands.edit_message_safe",
                 new=mock.AsyncMock(return_value=SimpleNamespace(message_id=506)),
             ) as desc_err_edit_mock,
         ):
@@ -1060,11 +1060,11 @@ class DeliverFinalMessageTest(unittest.IsolatedAsyncioTestCase):
                 new=mock.AsyncMock(),
             ) as parsed_mock,
             mock.patch(
-                "bridge.send_message_safe",
+                "bridge_commands.send_message_safe",
                 new=mock.AsyncMock(return_value=SimpleNamespace(message_id=601)),
             ) as send_mock,
             mock.patch(
-                "bridge.edit_message_safe",
+                "bridge_commands.edit_message_safe",
                 new=mock.AsyncMock(return_value=SimpleNamespace(message_id=601)),
             ) as edit_mock,
         ):
@@ -1093,11 +1093,11 @@ class DeliverFinalMessageTest(unittest.IsolatedAsyncioTestCase):
                 new=mock.AsyncMock(return_value="plain <raw> output"),
             ),
             mock.patch(
-                "bridge.send_message_safe",
+                "bridge_commands.send_message_safe",
                 new=mock.AsyncMock(return_value=SimpleNamespace(message_id=602)),
             ),
             mock.patch(
-                "bridge.edit_message_safe",
+                "bridge_commands.edit_message_safe",
                 new=mock.AsyncMock(return_value=SimpleNamespace(message_id=602)),
             ) as plain_edit_mock,
         ):
@@ -1117,11 +1117,11 @@ class DeliverFinalMessageTest(unittest.IsolatedAsyncioTestCase):
                 new=mock.AsyncMock(return_value=huge_raw),
             ),
             mock.patch(
-                "bridge.send_message_safe",
+                "bridge_commands.send_message_safe",
                 new=mock.AsyncMock(return_value=SimpleNamespace(message_id=603)),
             ),
             mock.patch(
-                "bridge.edit_message_safe",
+                "bridge_commands.edit_message_safe",
                 new=mock.AsyncMock(return_value=SimpleNamespace(message_id=603)),
             ) as long_edit_mock,
             mock.patch.object(self.bridge, "_send_html", new=mock.AsyncMock()) as extra_html_mock,
