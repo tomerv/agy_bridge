@@ -12,6 +12,12 @@ from pathlib import Path
 
 BRIDGE_DIR = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(BRIDGE_DIR))
+TESTS_DIR = Path(__file__).resolve().parent
+if str(TESTS_DIR) not in sys.path:
+    sys.path.insert(0, str(TESTS_DIR))
+from _test_logging import configure_test_logging  # noqa: E402
+
+configure_test_logging()
 
 from config import (  # noqa: E402
     DEFAULT_DB_PATH,

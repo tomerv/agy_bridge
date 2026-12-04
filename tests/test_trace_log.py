@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
 import sys
 import tempfile
@@ -14,6 +15,12 @@ from unittest import mock
 
 BRIDGE_DIR = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(BRIDGE_DIR))
+TESTS_DIR = Path(__file__).resolve().parent
+if str(TESTS_DIR) not in sys.path:
+    sys.path.insert(0, str(TESTS_DIR))
+from _test_logging import configure_test_logging  # noqa: E402
+
+configure_test_logging()
 
 from acp_client import AcpClient  # noqa: E402
 from bridge import AgyBridge, TopicState, _TurnStatusUpdater  # noqa: E402
@@ -127,6 +134,18 @@ class TraceLoggerTest(unittest.TestCase):
             self.assertEqual(first["tid"], 42)
             self.assertEqual(first["sid"], "conv-1")
             self.assertNotIn("ignored", first)
+
+    def test_configure_test_logging_suppresses_last_resort_warnings(self) -> None:
+        configure_test_logging()
+        bridge_logger = logging.getLogger("agy-bridge")
+        test_handlers = [
+            h for h in bridge_logger.handlers if getattr(h, "_agy_test_handler", False)
+        ]
+        self.assertEqual(len(test_handlers), 1)
+        self.assertEqual(test_handlers[0].level, logging.ERROR)
+        with self.assertLogs("agy-bridge", level="INFO") as captured:
+            bridge_logger.warning("expected warning for capture")
+        self.assertEqual(len(captured.output), 1)
 
 
 class ConfigTraceTest(unittest.TestCase):
