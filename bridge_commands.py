@@ -100,9 +100,16 @@ class BridgeCommandsMixin:
                     + (f" (discarded {discarded} queued message(s))." if discarded else ".")
                 )
                 await self._finalize_quota_hold_notice(hold, resolved_note)
+                self._log_action(
+                    "cmd_new",
+                    tid=tid,
+                    action="cleared_quota_hold",
+                    discarded=discarded,
+                )
             elif kind == "compact":
                 existing = list(self.store.list_topic_queues().get(tid, ()))
                 if any(item.get("kind") == "compact" for item in existing):
+                    self._log_action("cmd_compact", tid=tid, action="dedup_quota_hold")
                     await self._send_plain(
                         tid,
                         "🗜 /compact is already queued while quota resets.",
@@ -124,6 +131,7 @@ class BridgeCommandsMixin:
                     }
                 )
                 self.store.set_topic_queue(tid, existing)
+                self._log_action("cmd_compact", tid=tid, action="queued_quota_hold")
                 await self._send_plain(
                     tid,
                     "🗜 Queued /compact — will run after quota resets.",
@@ -143,6 +151,13 @@ class BridgeCommandsMixin:
                     active_kind=state.active_kind,
                     action="dedup_active",
                 )
+                self._log_action(
+                    f"cmd_{kind}",
+                    tid=tid,
+                    busy=state.turn_busy,
+                    action="dedup_active",
+                    emit_trace=False,
+                )
                 await self._send_plain(
                     tid,
                     "🗜 Compaction is already in progress.",
@@ -159,6 +174,13 @@ class BridgeCommandsMixin:
                     active_kind=state.active_kind,
                     action="dedup_queued",
                 )
+                self._log_action(
+                    f"cmd_{kind}",
+                    tid=tid,
+                    busy=state.turn_busy,
+                    action="dedup_queued",
+                    emit_trace=False,
+                )
                 await self._send_plain(
                     tid,
                     "🗜 /compact is already queued after the current turn.",
@@ -166,6 +188,7 @@ class BridgeCommandsMixin:
                 )
                 return
         busy_or_queued = state.turn_busy or not state.queue.empty()
+        ctrl_action = "queued" if busy_or_queued else "immediate"
         self.trace.log(
             "bridge",
             "control_enqueued",
@@ -173,7 +196,14 @@ class BridgeCommandsMixin:
             kind=kind,
             busy=state.turn_busy,
             active_kind=state.active_kind,
-            action="queued" if busy_or_queued else "immediate",
+            action=ctrl_action,
+        )
+        self._log_action(
+            f"cmd_{kind}",
+            tid=tid,
+            busy=state.turn_busy,
+            action=ctrl_action,
+            emit_trace=False,
         )
         await state.queue.put(QueueItem(kind=kind, thread_id=tid, text=arg))
         self._sync_topic_queue(state)
@@ -251,6 +281,7 @@ class BridgeCommandsMixin:
                 sent_at=cmd_meta["sent_at"],
             )
         self.trace.log("bridge", "unknown_command", tid=tid, command=cmd_base)
+        self._log_action("unknown_command", tid=tid, command=cmd_base, emit_trace=False)
         cmd_lines = "\n".join(
             f"• <code>/{html.escape(c.command)}</code> — "
             f"{_BOT_COMMAND_HTML_DESCRIPTIONS.get(c.command, html.escape(c.description))}"
@@ -269,11 +300,33 @@ class BridgeCommandsMixin:
             return
         cq = update.callback_query
         data = str(cq.data or "")
+        t0 = time.monotonic()
+
+        def _log_cb(
+            kind: str,
+            outcome: str,
+            *,
+            tid: int | None = None,
+            detail: str | None = None,
+            error: str | None = None,
+            level: int = logging.INFO,
+        ) -> None:
+            self._log_action(
+                "callback_query",
+                tid=tid,
+                kind=kind,
+                outcome=outcome,
+                detail=detail,
+                error=error,
+                elapsed_ms=round((time.monotonic() - t0) * 1000, 1),
+                level=level,
+            )
 
         if data.startswith("qr:"):
             parts = data.split(":", 2)
             if len(parts) != 3 or not parts[2].lstrip("-").isdigit():
                 await cq.answer("Invalid quota action.")
+                _log_cb("qr", "invalid", detail=data)
                 return
             action = parts[1]
             tid = self.workspaces.normalize_thread_id(int(parts[2]))
@@ -281,6 +334,7 @@ class BridgeCommandsMixin:
             if action in ("schedule", "unschedule", "arm", "disarm"):
                 if hold is None:
                     await cq.answer("Quota hold is no longer active.")
+                    _log_cb("qr", "no_active_hold", tid=tid, detail=action)
                     return
                 schedule = action in ("schedule", "arm")
                 self.store.set_quota_hold_auto_resume(tid, schedule)
@@ -318,25 +372,35 @@ class BridgeCommandsMixin:
                     if schedule
                     else "Scheduled auto-resume cancelled."
                 )
+                _log_cb(
+                    "qr",
+                    "scheduled" if schedule else "unscheduled",
+                    tid=tid,
+                    detail=action,
+                )
                 return
 
             if action == "now":
                 await cq.answer("Use /resume to resume immediately.")
+                _log_cb("qr", "hint_resume", tid=tid, detail=action)
                 return
 
             if action == "cancel":
                 await cq.answer(
                     "Removed — use /stop all to cancel a hold and clear queued messages."
                 )
+                _log_cb("qr", "hint_stop_all", tid=tid, detail=action)
                 return
 
             await cq.answer("Unknown quota action.")
+            _log_cb("qr", "unknown_action", tid=tid, detail=action)
             return
 
         if data.startswith("resend:"):
             resolved = self.store.resolve_file_token(data[len("resend:") :])
             if resolved is None:
                 await cq.answer("File link expired.")
+                _log_cb("resend", "expired")
                 return
             tid, rel_path = resolved
             ws = self.workspaces.workspace_for_thread(tid)
@@ -344,6 +408,7 @@ class BridgeCommandsMixin:
             outbox_root = (ws / "outbox").resolve()
             if not target.is_file() or outbox_root not in target.parents:
                 await cq.answer("File no longer exists.")
+                _log_cb("resend", "missing_file", tid=tid, detail=rel_path)
                 return
             try:
                 await send_artifact_safe(
@@ -361,14 +426,25 @@ class BridgeCommandsMixin:
                     ),
                 )
                 await cq.answer(f"Sent {target.name}")
+                _log_cb("resend", "sent", tid=tid, detail=target.name)
             except Exception as exc:
-                await cq.answer(f"Failed: {format_exception_text(exc)}")
+                err_text = format_exception_text(exc)
+                await cq.answer(f"Failed: {err_text}")
+                _log_cb(
+                    "resend",
+                    "error",
+                    tid=tid,
+                    detail=target.name,
+                    error=err_text,
+                    level=logging.WARNING,
+                )
             return
 
         if data.startswith(("setmodel:", "setmodel_idx:")):
             parts = data.split(":", 2)
             if len(parts) != 3 or not parts[1].lstrip("-").isdigit():
                 await cq.answer("Invalid model selection.")
+                _log_cb("setmodel", "invalid", detail=data)
                 return
             tid = self.workspaces.normalize_thread_id(int(parts[1]))
             self._ensure_topic_provisioned(tid)
@@ -379,10 +455,12 @@ class BridgeCommandsMixin:
                 idx = int(parts[2]) if parts[2].isdigit() else -1
                 if not (0 <= idx < len(keys)):
                     await cq.answer("Unknown preset.")
+                    _log_cb("setmodel", "unknown_index", tid=tid, detail=parts[2])
                     return
                 preset_key = keys[idx]
             if preset_key not in self.config.model_presets:
                 await cq.answer("Unknown preset.")
+                _log_cb("setmodel", "unknown_preset", tid=tid, detail=preset_key)
                 return
             spec = self.config.preset_spec(preset_key)
             self.store.set_topic_model(tid, spec)
@@ -407,12 +485,14 @@ class BridgeCommandsMixin:
                     full_text=preview_txt,
                     edited=True,
                 )
+            _log_cb("setmodel", "updated", tid=tid, detail=preset_key)
             return
 
         if data.startswith("aq:"):
             parts = data.split(":")
             if len(parts) != 4 or not parts[2].isdigit() or not parts[3].isdigit():
                 await cq.answer("Invalid option.")
+                _log_cb("aq", "invalid", detail=data)
                 return
             token = parts[1]
             q_idx = int(parts[2])
@@ -420,18 +500,22 @@ class BridgeCommandsMixin:
             pq = self._questions.get(token)
             if pq is None:
                 await cq.answer("This question is no longer active.")
+                _log_cb("aq", "expired", detail=token)
                 return
             if not (0 <= q_idx < len(pq.questions)):
                 await cq.answer("Invalid question.")
+                _log_cb("aq", "invalid_question", tid=pq.thread_id, detail=str(q_idx))
                 return
             q = pq.questions[q_idx]
             if not (0 <= opt_idx < len(q["options"])):
                 await cq.answer("Invalid option.")
+                _log_cb("aq", "invalid_option", tid=pq.thread_id, detail=str(opt_idx))
                 return
 
             if len(pq.questions) == 1 and not q.get("is_multi_select"):
                 pq.selections[0] = [opt_idx]
                 await self._complete_question(cq, pq)
+                _log_cb("aq", "completed_single", tid=pq.thread_id, detail=f"{q_idx}:{opt_idx}")
                 return
 
             self._questions.toggle_option(pq, q_idx, opt_idx)
@@ -449,6 +533,7 @@ class BridgeCommandsMixin:
                     )
                 except Exception:
                     pass
+            _log_cb("aq", "toggled", tid=pq.thread_id, detail=f"{q_idx}:{opt_idx}")
             return
 
         if data.startswith("aq_sub:"):
@@ -456,22 +541,28 @@ class BridgeCommandsMixin:
             pq = self._questions.get(token)
             if pq is None:
                 await cq.answer("This question is no longer active.")
+                _log_cb("aq_sub", "expired", detail=token)
                 return
             if not all(pq.selections.get(i) for i in range(len(pq.questions))):
                 await cq.answer("Please select an option for each question first.")
+                _log_cb("aq_sub", "incomplete", tid=pq.thread_id)
                 return
             await self._complete_question(cq, pq, toast="Submitted!")
+            _log_cb("aq_sub", "submitted", tid=pq.thread_id)
             return
 
         await cq.answer()
+        _log_cb("unknown", "ignored", detail=data)
 
     # --- Command Implementations ---
 
     async def _cmd_resume(self, thread_id: int) -> None:
         hold = self.store.get_quota_hold(thread_id)
         if hold is None:
+            self._log_action("cmd_resume", tid=thread_id, had_hold=False)
             await self._send_plain(thread_id, "No active quota hold in this topic.")
             return
+        self._log_action("cmd_resume", tid=thread_id, had_hold=True)
         await self._release_quota_hold(thread_id, reason="manual")
 
     async def _cmd_stop(self, thread_id: int, clear_queue: bool = False) -> None:
@@ -502,12 +593,28 @@ class BridgeCommandsMixin:
                             )
                         except Exception:
                             pass
+                    self._log_action(
+                        "cmd_stop",
+                        tid=thread_id,
+                        clear_queue=clear_queue,
+                        outcome="quota_hold_disarmed",
+                        cleared=0,
+                        emit_trace=False,
+                    )
                     await self._send_plain(
                         thread_id,
                         f"⏸ Cancelled scheduled auto-resume. {queued_cnt} queued message(s) remain held — "
                         "send /resume to run them or /stop all to cancel the hold and discard the queue.",
                     )
                 else:
+                    self._log_action(
+                        "cmd_stop",
+                        tid=thread_id,
+                        clear_queue=clear_queue,
+                        outcome="quota_hold_paused",
+                        cleared=0,
+                        emit_trace=False,
+                    )
                     await self._send_plain(
                         thread_id,
                         f"ℹ️ Quota hold is paused with {queued_cnt} queued message(s). "
@@ -537,12 +644,28 @@ class BridgeCommandsMixin:
             await self._finalize_quota_hold_notice(hold, resolved_note)
             state = self.topics.get(thread_id)
             if state is None or (state.active_run is None and not state.turn_busy):
+                self._log_action(
+                    "cmd_stop",
+                    tid=thread_id,
+                    clear_queue=clear_queue,
+                    outcome="quota_hold_cancelled",
+                    cleared=cleared_q,
+                    emit_trace=False,
+                )
                 extra = f" (cleared {cleared_q} queued item(s))" if cleared_q else ""
                 await self._send_plain(thread_id, f"🛑 Cancelled quota hold{extra}.")
                 return
 
         state = self.topics.get(thread_id)
         if state is None:
+            self._log_action(
+                "cmd_stop",
+                tid=thread_id,
+                clear_queue=clear_queue,
+                outcome="idle",
+                cleared=0,
+                emit_trace=False,
+            )
             await self._send_plain(thread_id, "Nothing is running in this topic.")
             return
         cleared = 0
@@ -555,6 +678,14 @@ class BridgeCommandsMixin:
             state.steered = False
             self.store.clear_active_turn(thread_id)
             state.active_run.cancel()
+            self._log_action(
+                "cmd_stop",
+                tid=thread_id,
+                clear_queue=clear_queue,
+                outcome="cancelled_active",
+                cleared=cleared,
+                emit_trace=False,
+            )
             extra = f" (cleared {cleared} queued item(s))" if cleared else ""
             await self._send_plain(
                 thread_id, f"🛑 Sent interrupt to active run{extra}."
@@ -563,15 +694,32 @@ class BridgeCommandsMixin:
             state.steered = False
             state.pending_cancel = True
             self.store.clear_active_turn(thread_id)
+            self._log_action(
+                "cmd_stop",
+                tid=thread_id,
+                clear_queue=clear_queue,
+                outcome="pending_cancel",
+                cleared=cleared,
+                emit_trace=False,
+            )
             extra = f" (cleared {cleared} queued item(s))" if cleared else ""
             await self._send_plain(
                 thread_id, f"🛑 Stopping active run{extra}."
             )
         else:
+            self._log_action(
+                "cmd_stop",
+                tid=thread_id,
+                clear_queue=clear_queue,
+                outcome="idle",
+                cleared=cleared,
+                emit_trace=False,
+            )
             msg = f"Cleared {cleared} queued item(s)." if cleared else "Nothing is running in this topic."
             await self._send_plain(thread_id, msg)
 
     async def _cmd_status(self, thread_id: int) -> None:
+        t0 = time.monotonic()
         ws = self._ensure_topic_provisioned(thread_id)
         topic_row = self.store.get_topic(thread_id) or {}
         state = self.topics.get(thread_id)
@@ -596,6 +744,7 @@ class BridgeCommandsMixin:
         except OSError:
             load_str = "n/a"
 
+        queue_depth = state.queue.qsize() if state else 0
         text = format_status_html(
             label=label,
             uptime=read_uptime_str(),
@@ -605,18 +754,32 @@ class BridgeCommandsMixin:
             mem_total_gib=vm.total / (1024**3),
             mem_pct=vm.percent,
             busy_seconds=busy_seconds,
-            queue_depth=state.queue.qsize() if state else 0,
+            queue_depth=queue_depth,
             active_topics=sum(1 for s in self.topics.values() if s.turn_busy),
             model_label=model_label,
             workspace=ws,
             conv_id=topic_row.get("conversation_id"),
         )
         await self._send_html(thread_id, text)
+        self._log_action(
+            "cmd_status",
+            tid=thread_id,
+            queue_depth=queue_depth,
+            busy_seconds=busy_seconds,
+            elapsed_ms=round((time.monotonic() - t0) * 1000, 1),
+        )
 
     async def _cmd_files(self, thread_id: int, arg: str) -> None:
+        t0 = time.monotonic()
         ws = self._ensure_topic_provisioned(thread_id)
         items = self.workspaces.list_recent_outbox(ws, limit=20)
         if not items:
+            self._log_action(
+                "cmd_files",
+                tid=thread_id,
+                action="empty",
+                elapsed_ms=round((time.monotonic() - t0) * 1000, 1),
+            )
             await self._send_plain(thread_id, "outbox/ is currently empty for this topic.")
             return
         if arg:
@@ -629,6 +792,13 @@ class BridgeCommandsMixin:
                         selected_rel = rel
                         break
             if selected_rel is None:
+                self._log_action(
+                    "cmd_files",
+                    tid=thread_id,
+                    arg=arg,
+                    action="invalid",
+                    elapsed_ms=round((time.monotonic() - t0) * 1000, 1),
+                )
                 await self._send_plain(
                     thread_id,
                     f"No outbox file matching {arg!r}. Run /files to list available files.",
@@ -650,11 +820,32 @@ class BridgeCommandsMixin:
                         filename=p.name,
                     ),
                 )
+                self._log_action(
+                    "cmd_files",
+                    tid=thread_id,
+                    arg=arg,
+                    action="send",
+                    file=selected_rel,
+                    ok=True,
+                    elapsed_ms=round((time.monotonic() - t0) * 1000, 1),
+                )
             except Exception as exc:
+                err_text = format_exception_text(exc)
+                self._log_action(
+                    "cmd_files",
+                    tid=thread_id,
+                    arg=arg,
+                    action="send",
+                    file=selected_rel,
+                    ok=False,
+                    error=err_text,
+                    elapsed_ms=round((time.monotonic() - t0) * 1000, 1),
+                    level=logging.WARNING,
+                )
                 await self._send_html(
                     thread_id,
                     f"⚠️ Failed to send <code>{html.escape(selected_rel)}</code>: "
-                    f"{html.escape(format_exception_text(exc))}",
+                    f"{html.escape(err_text)}",
                 )
             return
 
@@ -678,15 +869,32 @@ class BridgeCommandsMixin:
             "\n".join(lines),
             reply_markup=InlineKeyboardMarkup(keyboard_rows) if keyboard_rows else None,
         )
+        self._log_action(
+            "cmd_files",
+            tid=thread_id,
+            action="list",
+            count=len(items),
+            elapsed_ms=round((time.monotonic() - t0) * 1000, 1),
+        )
 
     async def _cmd_usage(self, thread_id: int, arg: str = "") -> None:
+        t0 = time.monotonic()
         mode = arg.strip().lower()
         if mode not in ("", "raw"):
+            self._log_action(
+                "cmd_usage",
+                tid=thread_id,
+                mode="invalid",
+                arg=arg,
+                ok=False,
+                elapsed_ms=round((time.monotonic() - t0) * 1000, 1),
+            )
             await self._send_html(
                 thread_id, "Usage: <code>/usage</code> or <code>/usage raw</code>"
             )
             return
         is_raw = mode == "raw"
+        mode_lbl = "raw" if is_raw else "parsed"
         ws = self._ensure_topic_provisioned(thread_id)
         usage_task: asyncio.Task[Any] = asyncio.create_task(
             self.runner.get_usage_raw(cwd=ws)
@@ -755,7 +963,15 @@ class BridgeCommandsMixin:
             usage = await usage_task
         except Exception as exc:
             err_text = format_exception_text(exc)
-            LOGGER.warning("Failed to query agy /usage for topic %s: %s", thread_id, err_text)
+            self._log_action(
+                "cmd_usage",
+                tid=thread_id,
+                mode=mode_lbl,
+                ok=False,
+                elapsed_ms=round((time.monotonic() - t0) * 1000, 1),
+                error=err_text,
+                level=logging.WARNING,
+            )
             await _finish(f"⚠️ Failed to query agy /usage: {err_text}", parse_mode=None)
             return
         except BaseException:
@@ -786,12 +1002,27 @@ class BridgeCommandsMixin:
             await _finish(_wrap_raw(chunks[0]), parse_mode="HTML")
             for extra in chunks[1:]:
                 await self._send_html(thread_id, _wrap_raw(extra))
+            self._log_action(
+                "cmd_usage",
+                tid=thread_id,
+                mode=mode_lbl,
+                ok=True,
+                elapsed_ms=round((time.monotonic() - t0) * 1000, 1),
+            )
             return
 
         text = format_usage_html(usage, self.config.low_quota_threshold_percent)
         await _finish(text, parse_mode="HTML")
+        self._log_action(
+            "cmd_usage",
+            tid=thread_id,
+            mode=mode_lbl,
+            ok=True,
+            elapsed_ms=round((time.monotonic() - t0) * 1000, 1),
+        )
 
     async def _cmd_model(self, thread_id: int, arg: str) -> None:
+        t0 = time.monotonic()
         if not arg:
             current = await self._ensure_topic_model(thread_id, announce_fallback=False)
             text = (
@@ -805,6 +1036,14 @@ class BridgeCommandsMixin:
             await self._send_html(
                 thread_id, text, reply_markup=self._model_picker_markup(thread_id)
             )
+            self._log_action(
+                "cmd_model",
+                tid=thread_id,
+                action="picker",
+                model=current.get("preset") or current.get("model"),
+                ok=True,
+                elapsed_ms=round((time.monotonic() - t0) * 1000, 1),
+            )
             return
 
         low = arg.strip().lower()
@@ -815,14 +1054,34 @@ class BridgeCommandsMixin:
             if reason:
                 msg += f"\n<i>({html.escape(reason)})</i>"
             await self._send_html(thread_id, msg)
+            self._log_action(
+                "cmd_model",
+                tid=thread_id,
+                arg=arg,
+                action="auto",
+                model=spec.get("preset") or spec.get("model"),
+                ok=True,
+                elapsed_ms=round((time.monotonic() - t0) * 1000, 1),
+            )
             return
 
         if low == "list":
             try:
                 models = await self.runner.list_models()
             except Exception as exc:
+                err_text = format_exception_text(exc)
+                self._log_action(
+                    "cmd_model",
+                    tid=thread_id,
+                    arg=arg,
+                    action="list",
+                    ok=False,
+                    error=err_text,
+                    elapsed_ms=round((time.monotonic() - t0) * 1000, 1),
+                    level=logging.WARNING,
+                )
                 await self._send_plain(
-                    thread_id, f"⚠️ Failed to run agy models: {format_exception_text(exc)}"
+                    thread_id, f"⚠️ Failed to run agy models: {err_text}"
                 )
                 return
             lines = ["<b>Available agy models:</b>"] + [
@@ -830,6 +1089,15 @@ class BridgeCommandsMixin:
                 for slug, label in models
             ]
             await self._send_html(thread_id, "\n".join(lines))
+            self._log_action(
+                "cmd_model",
+                tid=thread_id,
+                arg=arg,
+                action="list",
+                count=len(models),
+                ok=True,
+                elapsed_ms=round((time.monotonic() - t0) * 1000, 1),
+            )
             return
 
         for key, preset in self.config.model_presets.items():
@@ -841,13 +1109,33 @@ class BridgeCommandsMixin:
                     thread_id,
                     f"🧠 Topic model set to <b>{html.escape(spec['label'])}</b>.",
                 )
+                self._log_action(
+                    "cmd_model",
+                    tid=thread_id,
+                    arg=arg,
+                    action="preset",
+                    model=spec.get("preset") or spec.get("model"),
+                    ok=True,
+                    elapsed_ms=round((time.monotonic() - t0) * 1000, 1),
+                )
                 return
 
         try:
             models = await self.runner.list_models()
         except Exception as exc:
+            err_text = format_exception_text(exc)
+            self._log_action(
+                "cmd_model",
+                tid=thread_id,
+                arg=arg,
+                action="custom",
+                ok=False,
+                error=err_text,
+                elapsed_ms=round((time.monotonic() - t0) * 1000, 1),
+                level=logging.WARNING,
+            )
             await self._send_plain(
-                thread_id, f"⚠️ Failed to query agy models: {format_exception_text(exc)}"
+                thread_id, f"⚠️ Failed to query agy models: {err_text}"
             )
             return
 
@@ -856,6 +1144,14 @@ class BridgeCommandsMixin:
             planner = resolve_model_label(left_q, models)
             executor = resolve_model_label(right_q, models)
             if not planner or not executor:
+                self._log_action(
+                    "cmd_model",
+                    tid=thread_id,
+                    arg=arg,
+                    action="custom_invalid",
+                    ok=False,
+                    elapsed_ms=round((time.monotonic() - t0) * 1000, 1),
+                )
                 await self._send_plain(
                     thread_id,
                     f"Could not uniquely resolve pair {arg!r}. Use /model list to check exact model names or slugs.",
@@ -870,6 +1166,14 @@ class BridgeCommandsMixin:
         else:
             single = resolve_model_label(arg, models)
             if not single:
+                self._log_action(
+                    "cmd_model",
+                    tid=thread_id,
+                    arg=arg,
+                    action="single_invalid",
+                    ok=False,
+                    elapsed_ms=round((time.monotonic() - t0) * 1000, 1),
+                )
                 await self._send_plain(thread_id, f"Unknown model {arg!r}. Use /model or /model list.")
                 return
             spec = {"preset": single[0], "label": single[1], "model": single[0]}
@@ -878,6 +1182,15 @@ class BridgeCommandsMixin:
         await self._send_html(
             thread_id,
             f"🧠 Topic model set to <b>{html.escape(spec['label'])}</b>.",
+        )
+        self._log_action(
+            "cmd_model",
+            tid=thread_id,
+            arg=arg,
+            action="custom",
+            model=spec.get("label"),
+            ok=True,
+            elapsed_ms=round((time.monotonic() - t0) * 1000, 1),
         )
 
     async def _commit_offset_and_notice(self, thread_id: int, kind: str) -> None:
@@ -911,8 +1224,16 @@ class BridgeCommandsMixin:
             stderr=asyncio.subprocess.PIPE,
         )
         _, stderr_b = await proc.communicate()
+        err = stderr_b.decode("utf-8", errors="replace").strip() if proc.returncode != 0 else None
+        self._log_action(
+            "cmd_restart",
+            tid=thread_id,
+            returncode=proc.returncode,
+            ok=(proc.returncode == 0),
+            error=err,
+            level=(logging.INFO if proc.returncode == 0 else logging.WARNING),
+        )
         if proc.returncode != 0:
-            err = stderr_b.decode("utf-8", errors="replace").strip()
             await self._send_plain(
                 thread_id,
                 f"⚠️ systemctl restart returned {proc.returncode}: {err or 'exiting process'}",
@@ -931,9 +1252,17 @@ class BridgeCommandsMixin:
             stderr=asyncio.subprocess.PIPE,
         )
         _, stderr_b = await proc.communicate()
+        err = stderr_b.decode("utf-8", errors="replace").strip() if proc.returncode != 0 else None
+        self._log_action(
+            "cmd_reboot",
+            tid=thread_id,
+            returncode=proc.returncode,
+            ok=(proc.returncode == 0),
+            error=err,
+            level=(logging.INFO if proc.returncode == 0 else logging.WARNING),
+        )
         if proc.returncode != 0:
             self.store.delete_meta("pending_startup_notice")
-            err = stderr_b.decode("utf-8", errors="replace").strip()
             await self._send_plain(
                 thread_id,
                 "❌ Passwordless reboot is not configured.\n"

@@ -341,14 +341,23 @@ class QuotaHoldMixin:
             )
         if auto_resume:
             self._arm_quota_timer(tid, reset_at)
+        wait_s = round(max(0.0, reset_at - time.time()), 1)
         self.trace.log(
             "bridge",
             "quota_hold_entered",
             tid=tid,
-            reset_in_s=round(max(0.0, reset_at - time.time()), 1),
+            reset_in_s=wait_s,
             auto_resume=auto_resume,
             retry_count=retry_count,
             had_work=had_work,
+        )
+        self._log_action(
+            "quota_hold_entered",
+            tid=tid,
+            wait_s=wait_s,
+            auto_resume=auto_resume,
+            quota_group=quota_group,
+            emit_trace=False,
         )
 
     async def _release_quota_hold(self, thread_id: int, *, reason: str) -> bool:
@@ -426,12 +435,20 @@ class QuotaHoldMixin:
                             )
                         except Exception:
                             pass
+                    rearm_wait_s = round(max(0.0, next_reset - time.time()), 1)
                     self.trace.log(
                         "bridge",
                         "quota_hold_rearmed",
                         tid=thread_id,
                         retry_count=next_retry_cnt,
-                        reset_in_s=round(max(0.0, next_reset - time.time()), 1),
+                        reset_in_s=rearm_wait_s,
+                    )
+                    self._log_action(
+                        "quota_hold_rearmed",
+                        tid=thread_id,
+                        retry_count=next_retry_cnt,
+                        reset_in_s=rearm_wait_s,
+                        emit_trace=False,
                     )
                     return False
 
@@ -509,6 +526,14 @@ class QuotaHoldMixin:
                 queued_followups=0,
                 deleted_count=total_deleted,
                 empty_after_deletes=True,
+            )
+            self._log_action(
+                "quota_hold_released",
+                tid=thread_id,
+                reason=reason,
+                queued_count=0,
+                deleted_count=total_deleted,
+                emit_trace=False,
             )
             return True
 
@@ -605,6 +630,14 @@ class QuotaHoldMixin:
             queued_followups=len(queued_items),
             deleted_count=total_deleted,
         )
+        self._log_action(
+            "quota_hold_released",
+            tid=thread_id,
+            reason=reason,
+            queued_count=len(queued_items),
+            deleted_count=total_deleted,
+            emit_trace=False,
+        )
         return True
 
     async def _simulate_quota_hold(
@@ -638,6 +671,11 @@ class QuotaHoldMixin:
         hold = self.store.get_quota_hold(tid)
         if hold is None:
             raise RuntimeError("Failed storing simulated quota hold")
+        self._log_action(
+            "quota_hold_simulated",
+            tid=tid,
+            reset_in_seconds=reset_in_seconds,
+        )
         return {
             "thread_id": tid,
             "reset_at": hold["reset_at"],

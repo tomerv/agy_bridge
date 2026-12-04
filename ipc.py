@@ -28,6 +28,7 @@ from tg_helpers import (
     send_message_safe,
     split_text,
 )
+from trace_log import TraceLogger, preview_text
 from workspace_mgr import GENERAL_THREAD_ID, WorkspaceManager
 
 LOGGER = logging.getLogger("agy-bridge.ipc")
@@ -76,6 +77,7 @@ class BridgeIpcServer:
         record_sent_artifact_fn: Callable[[int, Path, int], None],
         simulate_quota_hold_fn: Callable[..., Awaitable[dict[str, Any]]] | None = None,
         message_exists_fn: Callable[[int], Awaitable[bool]] | None = None,
+        trace: TraceLogger | None = None,
     ) -> None:
         self.sock_path = sock_path
         self.bot = bot
@@ -86,6 +88,7 @@ class BridgeIpcServer:
         self._record_sent_artifact = record_sent_artifact_fn
         self._simulate_quota_hold = simulate_quota_hold_fn
         self._message_exists_fn = message_exists_fn
+        self._trace = trace
         self._server: asyncio.AbstractServer | None = None
 
     async def start(self) -> None:
@@ -172,6 +175,10 @@ class BridgeIpcServer:
         self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
     ) -> None:
         resp: dict[str, Any] = {"ok": False, "error": "empty request"}
+        t0 = time.monotonic()
+        action = "unknown"
+        log_tid: int | None = None
+        summary: dict[str, Any] = {}
         try:
             raw = await asyncio.wait_for(reader.readline(), timeout=10.0)
             if not raw:
@@ -201,6 +208,8 @@ class BridgeIpcServer:
                 thread_id = int(topic.message_thread_id)
                 topic_name = str(topic.name or raw_name)
                 self._ensure_topic(thread_id, label=topic_name)
+                log_tid = thread_id
+                summary = {"topic_name": preview_text(topic_name, 80)}
                 resp = {
                     "ok": True,
                     "thread_id": thread_id,
@@ -213,6 +222,7 @@ class BridgeIpcServer:
                     item["created_at_iso"] = _iso_utc(item.get("created_at"))
                     item["updated_at_iso"] = _iso_utc(item.get("updated_at"))
                     topics.append(item)
+                summary = {"count": len(topics)}
                 resp = {
                     "ok": True,
                     "count": len(topics),
@@ -226,6 +236,7 @@ class BridgeIpcServer:
                     thread_id: int | None = None
                 else:
                     thread_id = self.resolve_thread_id(req.get("topic"), req.get("cwd"))
+                log_tid = thread_id
 
                 raw_limit = req.get("limit", 50)
                 if raw_limit is None:
@@ -318,6 +329,11 @@ class BridgeIpcServer:
                         item["text"] = row["full_text"]
                     items.append(item)
 
+                summary = {
+                    "count": len(items),
+                    "all_topics": all_topics,
+                    "verify_live": verify_live,
+                }
                 resp = {
                     "ok": True,
                     "thread_id": thread_id,
@@ -329,6 +345,7 @@ class BridgeIpcServer:
             elif action == "copy_messages":
                 ids = _parse_positive_int_list(req.get("message_ids"), "message_ids")
                 thread_id = self.resolve_thread_id(req.get("topic"), req.get("cwd"))
+                log_tid = thread_id
                 self._ensure_topic(thread_id)
                 silent = bool(req.get("silent", False))
                 source_refs = self.store.get_messages_by_ids(ids)
@@ -371,6 +388,11 @@ class BridgeIpcServer:
                             "[copied]",
                             kind="copied",
                         )
+                summary = {
+                    "count": len(ids),
+                    "copied": len(copied_ids),
+                    "silent": silent,
+                }
                 resp = {
                     "ok": True,
                     "thread_id": thread_id,
@@ -395,6 +417,11 @@ class BridgeIpcServer:
                     self.store.mark_messages_deleted(deletable_ids, deleted_at=now)
                 else:
                     deleted = 0
+                summary = {
+                    "requested": len(ids),
+                    "deleted": deleted,
+                    "too_old": len(too_old_ids),
+                }
                 resp = {
                     "ok": True,
                     "deleted": deleted,
@@ -408,6 +435,7 @@ class BridgeIpcServer:
                     )
             elif action in ("send", "notify"):
                 thread_id = self.resolve_thread_id(req.get("topic"), req.get("cwd"))
+                log_tid = thread_id
                 self._ensure_topic(thread_id)
 
                 message = str(req.get("message") or "").strip()
@@ -473,11 +501,17 @@ class BridgeIpcServer:
                     except OSError:
                         pass
 
+                summary = {
+                    "chars": len(message),
+                    "files_sent": files_sent,
+                    "silent": silent,
+                }
                 resp = {"ok": True, "thread_id": thread_id, "files_sent": files_sent}
             elif action == "simulate_quota_hold":
                 if self._simulate_quota_hold is None:
                     raise ValueError("simulate_quota_hold is not configured")
                 thread_id = self.resolve_thread_id(req.get("topic"), req.get("cwd"))
+                log_tid = thread_id
                 reset_in_seconds = max(
                     1.0, min(3600.0, float(req.get("reset_in_seconds", 60.0)))
                 )
@@ -490,12 +524,45 @@ class BridgeIpcServer:
                     reset_in_seconds=reset_in_seconds,
                     prompt=prompt,
                 )
+                summary = {"reset_in_seconds": reset_in_seconds}
                 resp = {"ok": True, **res}
             else:
                 raise ValueError(f"Unknown action: {action}")
+
+            elapsed_ms = round((time.monotonic() - t0) * 1000, 1)
+            detail_parts = [f"tid={log_tid}"] if log_tid is not None else []
+            for k, v in summary.items():
+                detail_parts.append(f"{k}={v!r}" if isinstance(v, str) else f"{k}={v}")
+            detail_str = (" " + " ".join(detail_parts)) if detail_parts else ""
+            LOGGER.info("IPC action %s%s elapsed_ms=%.1f", action, detail_str, elapsed_ms)
+            if self._trace is not None:
+                self._trace.log(
+                    "ipc",
+                    f"ipc_{action}",
+                    tid=log_tid,
+                    ok=True,
+                    elapsed_ms=elapsed_ms,
+                    **summary,
+                )
         except Exception as exc:
+            elapsed_ms = round((time.monotonic() - t0) * 1000, 1)
             err_text = format_exception_text(exc)
-            LOGGER.warning("Unix IPC request failed: %s", err_text)
+            LOGGER.warning(
+                "Unix IPC request failed (action=%s, tid=%s, elapsed_ms=%.1f): %s",
+                action,
+                log_tid,
+                elapsed_ms,
+                err_text,
+            )
+            if self._trace is not None:
+                self._trace.log(
+                    "ipc",
+                    f"ipc_{action}",
+                    tid=log_tid,
+                    ok=False,
+                    elapsed_ms=elapsed_ms,
+                    error=err_text,
+                )
             resp = {"ok": False, "error": err_text}
         finally:
             try:

@@ -336,6 +336,185 @@ class BridgeStatusTraceTest(unittest.IsolatedAsyncioTestCase):
             ):
                 self.assertIn(expected, events)
 
+    async def test_bridge_and_ipc_actions_emit_logs_and_trace_events(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            trace_path = root / "actions_trace.jsonl"
+            cfg = BridgeConfig(
+                bot_token="12345:TEST",
+                allowed_user_id=111,
+                allowed_chat_id=-100999,
+                workspaces_dir=root / "ws",
+                db_path=root / "bridge.db",
+                sock_path=root / "bridge.sock",
+                agy_bin="/bin/true",
+                agy_extra_args=[],
+                api_base="http://127.0.0.1:1",
+                poll_timeout=1,
+                media_group_delay=0.15,
+                status_throttle=0.05,
+                sudo_bin="/bin/true",
+                systemctl_bin="/bin/true",
+                mid_turn_mode="send-immediately",
+                low_quota_threshold_percent=20.0,
+                primary_group_name=DEFAULT_MODELS_CONFIG["primary_group_name"],
+                default_preset=DEFAULT_MODELS_CONFIG["default_preset"],
+                fallback_preset=DEFAULT_MODELS_CONFIG["fallback_preset"],
+                model_presets=dict(DEFAULT_MODELS_CONFIG["presets"]),
+                trace_log_path=trace_path,
+            )
+            bridge = AgyBridge(cfg)
+            msg_seq = [200]
+
+            async def fake_send(*args, **kwargs):
+                msg_seq[0] += 1
+                return SimpleNamespace(message_id=msg_seq[0], date=None, edit_date=None)
+
+            healthy_usage = {
+                "groups": [
+                    {
+                        "name": "Gemini Models",
+                        "five_hour_pct": 85.0,
+                        "five_hour_reset": "2099-01-01T00:00:00Z",
+                        "weekly_pct": 50.0,
+                        "weekly_reset": "2099-01-07T00:00:00Z",
+                    }
+                ]
+            }
+            preset_key = next(iter(cfg.model_presets))
+
+            try:
+                await bridge.ipc.start()
+                with (
+                    self.assertLogs("agy-bridge", level="INFO") as bridge_logs,
+                    self.assertLogs("agy-bridge.ipc", level="INFO") as ipc_logs,
+                    mock.patch("bridge.send_message_safe", side_effect=fake_send),
+                    mock.patch("bridge_commands.send_message_safe", side_effect=fake_send),
+                    mock.patch(
+                        "bridge_commands.edit_message_safe",
+                        new=mock.AsyncMock(side_effect=fake_send),
+                    ),
+                    mock.patch("ipc.send_message_safe", side_effect=fake_send),
+                    mock.patch.object(
+                        bridge.runner,
+                        "get_usage",
+                        new=mock.AsyncMock(side_effect=[healthy_usage, TimeoutError()]),
+                    ),
+                ):
+                    await bridge._cmd_status(42)
+                    await bridge._cmd_usage(42)
+                    await bridge._cmd_usage(42)
+                    await bridge._cmd_model(42, "")
+
+                    cq = SimpleNamespace(
+                        data=f"setmodel:42:{preset_key}",
+                        message=SimpleNamespace(message_id=250, date=None, edit_date=None),
+                        answer=mock.AsyncMock(),
+                    )
+                    upd_cb = SimpleNamespace(
+                        update_id=10,
+                        effective_user=SimpleNamespace(id=111),
+                        effective_chat=SimpleNamespace(id=-100999),
+                        callback_query=cq,
+                    )
+                    await bridge._on_callback_query(upd_cb, None)  # type: ignore[arg-type]
+
+                    bridge.store.record_message(
+                        201, 42, "bot", "hello", kind="text", full_text="hello"
+                    )
+                    upd_rx = SimpleNamespace(
+                        update_id=11,
+                        message_reaction=SimpleNamespace(
+                            user=SimpleNamespace(id=111),
+                            chat=SimpleNamespace(id=-100999),
+                            message_id=201,
+                            old_reaction=[],
+                            new_reaction=[SimpleNamespace(emoji="👍")],
+                        ),
+                    )
+                    with mock.patch.object(
+                        bridge, "_enqueue_prompt", new=mock.AsyncMock()
+                    ) as eq_mock:
+                        await bridge._on_message_reaction(upd_rx, None)  # type: ignore[arg-type]
+                        eq_mock.assert_awaited_once()
+
+                    async def _ipc_call(payload: dict[str, object]) -> dict[str, object]:
+                        reader, writer = await asyncio.open_unix_connection(
+                            str(cfg.sock_path)
+                        )
+                        writer.write((json.dumps(payload) + "\n").encode("utf-8"))
+                        await writer.drain()
+                        line = await reader.readline()
+                        writer.close()
+                        await writer.wait_closed()
+                        return json.loads(line.decode("utf-8"))
+
+                    self.assertTrue((await _ipc_call({"action": "list_topics"}))["ok"])
+                    self.assertTrue(
+                        (
+                            await _ipc_call(
+                                {"action": "send", "topic": 42, "message": "hi via ipc"}
+                            )
+                        )["ok"]
+                    )
+                    self.assertFalse(
+                        (await _ipc_call({"action": "unknown_op"}))["ok"]
+                    )
+            finally:
+                state = bridge.topics.get(42)
+                if state and state.worker_task is not None:
+                    state.worker_task.cancel()
+                    await asyncio.gather(state.worker_task, return_exceptions=True)
+                await bridge.ipc.stop()
+                bridge.store.close()
+                bridge.trace.close()
+
+            joined_bridge_logs = "\n".join(bridge_logs.output)
+            for marker in (
+                "Bridge action cmd_status",
+                "Bridge action cmd_usage",
+                "Bridge action cmd_model",
+                "Bridge action callback_query",
+                "Bridge action message_reaction",
+                "TimeoutError",
+            ):
+                self.assertIn(marker, joined_bridge_logs)
+            self.assertTrue(
+                any(
+                    "WARNING:agy-bridge:Bridge action cmd_usage" in ln
+                    for ln in bridge_logs.output
+                )
+            )
+
+            joined_ipc_logs = "\n".join(ipc_logs.output)
+            for marker in (
+                "IPC action list_topics",
+                "IPC action send",
+                "Unix IPC request failed",
+            ):
+                self.assertIn(marker, joined_ipc_logs)
+
+            records = [
+                json.loads(line)
+                for line in trace_path.read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            ]
+            events = [r["event"] for r in records]
+            for expected in (
+                "cmd_status",
+                "cmd_usage",
+                "cmd_model",
+                "callback_query",
+                "message_reaction",
+                "ipc_list_topics",
+                "ipc_send",
+                "ipc_unknown_op",
+            ):
+                self.assertIn(expected, events)
+            usage_evs = [r for r in records if r["event"] == "cmd_usage"]
+            self.assertEqual([r["ok"] for r in usage_evs], [True, False])
+            self.assertEqual(usage_evs[1]["error"], "TimeoutError")
+
 
 if __name__ == "__main__":
     unittest.main()

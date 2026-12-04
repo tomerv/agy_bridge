@@ -38,6 +38,7 @@ from questions import (
     QuestionStore,
     format_question_answer,
     format_question_html,
+    question_markup,
 )
 from quota_holds import QuotaHoldMixin
 from status_updater import _TurnStatusUpdater
@@ -124,8 +125,56 @@ class AgyBridge(
             record_sent_artifact_fn=self._record_sent_artifact,
             simulate_quota_hold_fn=self._simulate_quota_hold,
             message_exists_fn=self._message_exists_in_telegram,
+            trace=self.trace,
         )
         self._register_handlers()
+
+    @staticmethod
+    def _format_log_fields(fields: dict[str, Any]) -> str:
+        parts: list[str] = []
+        for k, v in fields.items():
+            if v is None:
+                continue
+            if isinstance(v, str):
+                parts.append(f"{k}={preview_text(v, 120)!r}")
+            else:
+                parts.append(f"{k}={v}")
+        return " ".join(parts)
+
+    def _log_action(
+        self,
+        action_name: str,
+        /,
+        *,
+        tid: int | None = None,
+        sid: str | None = None,
+        level: int = logging.INFO,
+        trace_event: str | None = None,
+        emit_trace: bool = True,
+        **fields: Any,
+    ) -> None:
+        """Log a compact, secret-free action record to LOGGER and optionally trace.jsonl."""
+        log_fields: dict[str, Any] = {}
+        if tid is not None:
+            log_fields["tid"] = tid
+        if sid is not None:
+            log_fields["sid"] = sid
+        for k, v in fields.items():
+            if v is not None:
+                log_fields[k] = preview_text(v, 120) if isinstance(v, str) else v
+        detail = self._format_log_fields(log_fields)
+        if detail:
+            LOGGER.log(level, "Bridge action %s %s", action_name, detail)
+        else:
+            LOGGER.log(level, "Bridge action %s", action_name)
+        if emit_trace:
+            self.trace.log(
+                "bridge",
+                trace_event or action_name,
+                tid=tid,
+                sid=sid,
+                **{k: v for k, v in fields.items() if v is not None},
+            )
 
     def _register_handlers(self) -> None:
         for name, handler in (
@@ -220,8 +269,16 @@ class AgyBridge(
         overwrite_label: bool = False,
     ) -> Path:
         tid = self.workspaces.normalize_thread_id(thread_id)
+        was_missing = self.store.get_topic(tid) is None
         ws = self.workspaces.ensure_workspace(tid, label=label)
         self.store.upsert_topic(tid, ws, label=label, overwrite_label=overwrite_label)
+        if was_missing:
+            self._log_action(
+                "topic_provisioned",
+                tid=tid,
+                label=label,
+                overwrite_label=overwrite_label,
+            )
         return ws
 
     def _apply_topic_label(
@@ -235,8 +292,17 @@ class AgyBridge(
         if existing is not None:
             existing_lbl = str(existing.get("label") or "").strip()
             default_lbl = "General" if tid == GENERAL_THREAD_ID else f"Topic {tid}"
-            if authoritative or not existing_lbl or existing_lbl == default_lbl:
+            if (
+                (authoritative or not existing_lbl or existing_lbl == default_lbl)
+                and clean != existing_lbl
+            ):
                 self.store.update_label(tid, clean)
+                self._log_action(
+                    "topic_label_updated",
+                    tid=tid,
+                    label=clean,
+                    authoritative=authoritative,
+                )
         else:
             self._ensure_topic_provisioned(
                 tid, label=clean, overwrite_label=authoritative
@@ -268,6 +334,12 @@ class AgyBridge(
             return existing
         spec, reason = await self._select_default_model()
         self.store.set_topic_model(thread_id, spec)
+        self._log_action(
+            "model_selected",
+            tid=thread_id,
+            model=spec.get("preset") or spec.get("model"),
+            reason=reason,
+        )
         if reason and announce_fallback:
             await self._send_html(
                 thread_id,
@@ -321,6 +393,12 @@ class AgyBridge(
     ) -> None:
         self._questions.pop(pq.token)
         answer_text = format_question_answer(pq)
+        self._log_action(
+            "question_answered",
+            tid=pq.thread_id,
+            count=len(pq.questions),
+            answer=preview_text(answer_text, 80),
+        )
         await cq.answer(toast or f"Selected: {answer_text[:50]}")
         updated_html = format_question_html(pq, answered_summary=answer_text)
         msg_id = pq.message_id or (cq.message.message_id if cq.message else None)
@@ -567,6 +645,7 @@ class AgyBridge(
                 return_exceptions=True,
             )
         await self.runner.stop()
+        self._log_action("bridge_stopped")
         self.store.close()
         self.trace.close()
 
@@ -619,6 +698,13 @@ class AgyBridge(
                         "auto_resume_exhausted",
                         tid=tid,
                         attempts=attempts,
+                    )
+                    self._log_action(
+                        "auto_resume_exhausted",
+                        tid=tid,
+                        attempts=attempts,
+                        level=logging.WARNING,
+                        emit_trace=False,
                     )
                     try:
                         await self._send_plain(
@@ -703,6 +789,14 @@ class AgyBridge(
                     attempt=next_attempt,
                     queued_followups=len(queued_raw),
                 )
+                self._log_action(
+                    "auto_resume_enqueued",
+                    tid=tid,
+                    mode=mode,
+                    attempt=next_attempt,
+                    queued_followups=len(queued_raw),
+                    emit_trace=False,
+                )
                 try:
                     await self._send_plain(
                         tid,
@@ -738,6 +832,7 @@ class AgyBridge(
         )
         try:
             await self._send_plain(thread_id, msg)
+            self._log_action("startup_notice_sent", tid=thread_id, kind=kind)
         except TelegramError as exc:
             LOGGER.warning("Failed to deliver startup notice: %s", exc)
 
@@ -788,6 +883,14 @@ class AgyBridge(
             parse_mode=parse_mode,
             preview=preview_text(rec_preview, 100),
         )
+        self._log_action(
+            "final_send",
+            tid=thread_id,
+            msg_id=out_id,
+            replaced_status_id=status_msg_id,
+            chars=len(text),
+            emit_trace=False,
+        )
         if status_msg_id is not None:
             await self._retire_old_status_message(status_msg_id)
         return out_id
@@ -811,9 +914,26 @@ class AgyBridge(
                         filename=p.name,
                     ),
                 )
+                try:
+                    size_bytes: int | None = artifact.stat().st_size
+                except OSError:
+                    size_bytes = None
+                self._log_action(
+                    "artifact_sent",
+                    tid=thread_id,
+                    file=artifact.name,
+                    kind=infer_artifact_kind(artifact),
+                    size_bytes=size_bytes,
+                )
             except Exception as exc:
                 err_text = format_exception_text(exc)
-                LOGGER.warning("Failed sending artifact %s: %s", artifact, err_text)
+                self._log_action(
+                    "artifact_send_failed",
+                    tid=thread_id,
+                    file=artifact.name,
+                    error=err_text,
+                    level=logging.WARNING,
+                )
                 await self._send_html(
                     thread_id,
                     f"⚠️ Could not send <code>{html.escape(artifact.name)}</code>: {html.escape(err_text)}",
@@ -866,6 +986,12 @@ class AgyBridge(
             q_html,
             reply_markup=q_markup,
         )
+        self._log_action(
+            "question_sent",
+            tid=tid,
+            count=len(result.pending_questions or ()),
+            msg_id=pq.message_id,
+        )
         if status_msg_id is not None:
             await self._retire_old_status_message(status_msg_id)
         await self._dispatch_outbox_artifacts(tid, new_artifacts)
@@ -889,6 +1015,7 @@ class AgyBridge(
                     await self.runner.close_session(old_conv)
                     await self._dismiss_topic_question(state.thread_id)
                     self.store.clear_conversation_id(state.thread_id)
+                    self._log_action("cmd_new_executed", tid=state.thread_id, old_conv=old_conv)
                     await self._send_html(
                         state.thread_id,
                         "✨ Started a fresh conversation for this topic. Workspace files and <code>MEMORY.md</code> were preserved.",
@@ -897,6 +1024,7 @@ class AgyBridge(
                     conv_id = (self.store.get_topic(state.thread_id) or {}).get("conversation_id")
                     if not conv_id:
                         self._sync_topic_queue(state)
+                        self._log_action("cmd_compact_noop", tid=state.thread_id)
                         await self._send_plain(
                             state.thread_id,
                             "No active conversation to compact in this topic yet.",
@@ -1172,8 +1300,16 @@ class AgyBridge(
                         chunks=len(chunks),
                         preview=preview_text(text, 100),
                     )
+                    self._log_action(
+                        "mid_turn_send",
+                        tid=tid,
+                        chunks=len(chunks),
+                        chars=len(text),
+                        emit_trace=False,
+                    )
                     await updater.reset_below_mid_turn("⏳ Working...")
 
+                model_label = (model_spec or {}).get("preset") or (model_spec or {}).get("model")
                 self.trace.log(
                     "bridge",
                     "turn_start",
@@ -1181,8 +1317,18 @@ class AgyBridge(
                     kind=turn_kind,
                     sid=conv_id,
                     steered=steered,
-                    model=(model_spec or {}).get("preset") or (model_spec or {}).get("model"),
+                    model=model_label,
                     prompt_len=len(effective_prompt),
+                )
+                self._log_action(
+                    "turn_start",
+                    tid=tid,
+                    sid=conv_id,
+                    kind=turn_kind,
+                    steered=steered,
+                    model=model_label,
+                    chars=len(effective_prompt),
+                    emit_trace=False,
                 )
                 result = await self.runner.run_turn(
                     prompt=effective_prompt,
@@ -1208,6 +1354,10 @@ class AgyBridge(
                 return
 
             status_msg_id = updater.status_msg_id
+            elapsed_ms = round(
+                (time.monotonic() - (state.active_started_at or time.monotonic())) * 1000,
+                1,
+            )
             self.trace.log(
                 "bridge",
                 "turn_end",
@@ -1222,6 +1372,20 @@ class AgyBridge(
                 mid_turn_count=getattr(result, "delivered_mid_turn_count", 0),
                 has_questions=bool(result.pending_questions),
                 error=result.error,
+            )
+            self._log_action(
+                "turn_end",
+                tid=tid,
+                sid=result.conversation_id,
+                kind=turn_kind,
+                status=result.status,
+                exit_code=getattr(result, "exit_code", None),
+                elapsed_ms=elapsed_ms,
+                final_chars=len(result.final_text or ""),
+                mid_turn_count=getattr(result, "delivered_mid_turn_count", 0),
+                cancelled=result.cancelled,
+                error=result.error,
+                emit_trace=False,
             )
             if result.conversation_id and result.conversation_id != conv_id:
                 self.store.set_conversation_id(tid, result.conversation_id)
