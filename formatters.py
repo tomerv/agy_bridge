@@ -3,11 +3,24 @@
 from __future__ import annotations
 
 import html
+from collections.abc import Sequence
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 from config import BridgeConfig
+
+
+@dataclass(frozen=True)
+class DiskUsage:
+    """Mounted filesystem storage metrics for `/status` display."""
+
+    mountpoint: str
+    used_bytes: int
+    total_bytes: int
+    free_bytes: int
+    pct: float
 
 
 def progress_bar(pct: float, width: int = 10) -> str:
@@ -108,6 +121,17 @@ def format_weekly_reset(iso_str: str | None, now: datetime | None = None) -> str
     return format_reset_time(iso_str, now=ref, always_include_date=True)
 
 
+def _format_storage_pair(used_bytes: int, total_bytes: int) -> str:
+    """Format used/total byte counts using a common binary unit (MiB, GiB, or TiB)."""
+    if total_bytes >= 1024**4:
+        unit, divisor = "TiB", 1024**4
+    elif total_bytes >= 1024**3:
+        unit, divisor = "GiB", 1024**3
+    else:
+        unit, divisor = "MiB", 1024**2
+    return f"{used_bytes / divisor:.1f}/{total_bytes / divisor:.1f} {unit}"
+
+
 def format_status_html(
     *,
     label: str,
@@ -117,6 +141,7 @@ def format_status_html(
     mem_used_gib: float,
     mem_total_gib: float,
     mem_pct: float,
+    disks: Sequence[DiskUsage] = (),
     busy_seconds: int | None,
     queue_depth: int,
     active_topics: int,
@@ -137,13 +162,26 @@ def format_status_html(
         f"  • <b>Uptime:</b> {html.escape(uptime)}",
         f"  • <b>CPU:</b> {cpu_pct:.0f}% (load <code>{html.escape(load_str)}</code>)",
         f"  • <b>RAM:</b> <code>{ram_bar}</code> {mem_used_gib:.1f}/{mem_total_gib:.1f} GiB ({mem_pct:.0f}%)",
-        "",
-        "<b>💬 Topic</b>",
-        f"  • <b>State:</b> {state_badge} · Queue: {queue_depth} · Active: {active_topics}",
-        f"  • <b>Model:</b> {html.escape(model_label)}",
-        f"  • <b>Workspace:</b> <code>{html.escape(str(workspace))}</code>",
-        f"  • <b>Session:</b> {conv_display}",
     ]
+    if disks:
+        lines.append("  • <b>Storage:</b>")
+        for disk in disks:
+            disk_bar = progress_bar(disk.pct, width=8)
+            pair = _format_storage_pair(disk.used_bytes, disk.total_bytes)
+            lines.append(
+                f"    <code>{html.escape(disk.mountpoint)}</code>: "
+                f"<code>{disk_bar}</code> {pair} ({disk.pct:.0f}%)"
+            )
+    lines.extend(
+        [
+            "",
+            "<b>💬 Topic</b>",
+            f"  • <b>State:</b> {state_badge} · Queue: {queue_depth} · Active: {active_topics}",
+            f"  • <b>Model:</b> {html.escape(model_label)}",
+            f"  • <b>Workspace:</b> <code>{html.escape(str(workspace))}</code>",
+            f"  • <b>Session:</b> {conv_display}",
+        ]
+    )
     return "\n".join(lines)
 
 

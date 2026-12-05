@@ -34,6 +34,7 @@ from bridge import (  # noqa: E402
     _TurnStatusUpdater,
     parse_quota_exceeded,
 )
+from bridge_commands import collect_disk_usage  # noqa: E402
 from config import DEFAULT_MODELS_CONFIG, BridgeConfig  # noqa: E402
 from questions import (  # noqa: E402
     PendingQuestion,
@@ -1593,6 +1594,59 @@ class DeliverFinalMessageTest(unittest.IsolatedAsyncioTestCase):
             "[Inline buttons: [Open Doc](https://docs.dev)]",
             self.bridge._format_extra_message_context(fwd_btn_msg, "") or "",
         )
+
+
+class CollectDiskUsageTest(unittest.TestCase):
+    def test_filters_dedupes_sorts_and_handles_errors(self) -> None:
+        partitions = [
+            SimpleNamespace(device="/dev/loop0", mountpoint="/snap/core/1", fstype="squashfs"),
+            SimpleNamespace(device="/dev/sr0", mountpoint="/media/cdrom0", fstype="iso9660"),
+            SimpleNamespace(device="/dev/sda1", mountpoint="/boot/efi", fstype="vfat"),
+            SimpleNamespace(device="/dev/sdb1", mountpoint="/snap", fstype="ext4"),
+            SimpleNamespace(device="/dev/sda7", mountpoint="/var/bind/home", fstype="ext4"),
+            SimpleNamespace(device="/dev/sda7", mountpoint="/home", fstype="ext4"),
+            SimpleNamespace(device="/dev/nvme0n1p1", mountpoint="/data", fstype="ext4"),
+            SimpleNamespace(device="/dev/sda8", mountpoint="/unreadable", fstype="ext4"),
+            SimpleNamespace(device="/dev/sda6", mountpoint="/", fstype="ext4"),
+        ]
+        usages = {
+            "/": SimpleNamespace(used=10 * 1024**3, total=40 * 1024**3, free=28 * 1024**3, percent=26.0),
+            "/home": SimpleNamespace(used=3 * 1024**3, total=240 * 1024**3, free=230 * 1024**3, percent=1.5),
+            "/data": SimpleNamespace(used=100 * 1024**3, total=500 * 1024**3, free=400 * 1024**3, percent=20.0),
+        }
+
+        def fake_disk_usage(mp: str) -> SimpleNamespace:
+            if mp == "/unreadable":
+                raise PermissionError("denied")
+            if mp not in usages:
+                raise AssertionError(f"unexpected usage query for {mp}")
+            return usages[mp]
+
+        with (
+            mock.patch("bridge_commands.psutil.disk_partitions", return_value=partitions),
+            mock.patch("bridge_commands.psutil.disk_usage", side_effect=fake_disk_usage),
+            mock.patch("bridge_commands._stat_dev", return_value=None),
+        ):
+            disks = collect_disk_usage()
+
+        self.assertEqual([d.mountpoint for d in disks], ["/", "/data", "/home"])
+        self.assertEqual(disks[0].used_bytes, 10 * 1024**3)
+        self.assertEqual(disks[2].pct, 1.5)
+
+    def test_falls_back_to_fallback_paths_when_partitions_empty(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            ws = Path(td) / "workspaces" / "general"
+            ws.mkdir(parents=True)
+            usage = SimpleNamespace(used=2 * 1024**3, total=20 * 1024**3, free=18 * 1024**3, percent=10.0)
+
+            with (
+                mock.patch("bridge_commands.psutil.disk_partitions", return_value=[]),
+                mock.patch("bridge_commands.psutil.disk_usage", return_value=usage),
+            ):
+                disks = collect_disk_usage(fallback_paths=(ws, ws.parent))
+
+        self.assertGreaterEqual(len(disks), 1)
+        self.assertEqual(disks[0].mountpoint, "/")
 
 
 if __name__ == "__main__":

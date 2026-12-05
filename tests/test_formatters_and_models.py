@@ -14,6 +14,7 @@ sys.path.insert(0, str(BRIDGE_DIR))
 
 from config import BridgeConfig  # noqa: E402
 from formatters import (  # noqa: E402
+    DiskUsage,
     find_depleted_quota,
     format_relative_reset,
     format_reset_time,
@@ -91,6 +92,7 @@ class FormattersAndModelsTest(unittest.TestCase):
         self.assertIn("💬 Topic", idle_html)
         self.assertIn("🟢 Idle", idle_html)
         self.assertIn("<i>none yet</i>", idle_html)
+        self.assertNotIn("Storage:", idle_html)
 
         busy_html = format_status_html(
             label="Coding",
@@ -109,6 +111,32 @@ class FormattersAndModelsTest(unittest.TestCase):
         )
         self.assertIn("🟡 Busy (18s)", busy_html)
         self.assertIn("<code>conv-123</code>", busy_html)
+
+        storage_html = format_status_html(
+            label="General",
+            uptime="2h 5m",
+            cpu_pct=10.0,
+            load_str="0.10, 0.20, 0.30",
+            mem_used_gib=1.0,
+            mem_total_gib=8.0,
+            mem_pct=12.5,
+            disks=[
+                DiskUsage("/", 10 * 1024**3, 40 * 1024**3, 30 * 1024**3, 25.0),
+                DiskUsage("/boot", 256 * 1024**2, 512 * 1024**2, 256 * 1024**2, 50.0),
+                DiskUsage("/mnt/a&b", 1536 * 1024**3, 2 * 1024**4, 512 * 1024**3, 75.0),
+            ],
+            busy_seconds=None,
+            queue_depth=0,
+            active_topics=0,
+            model_label="Orchestrator: Neon High + Hydrogen High",
+            workspace="/home/agy/workspaces/general",
+            conv_id=None,
+        )
+        system_section = storage_html.split("<b>💬 Topic</b>")[0]
+        self.assertIn("  • <b>Storage:</b>", system_section)
+        self.assertIn("<code>/</code>: <code>▓▓░░░░░░</code> 10.0/40.0 GiB (25%)", system_section)
+        self.assertIn("<code>/boot</code>: <code>▓▓▓▓░░░░</code> 256.0/512.0 MiB (50%)", system_section)
+        self.assertIn("<code>/mnt/a&amp;b</code>: <code>▓▓▓▓▓▓░░</code> 1.5/2.0 TiB (75%)", system_section)
 
     def test_format_usage_html(self) -> None:
         now = datetime(2026, 11, 24, 19, 20, 22, tzinfo=timezone.utc)

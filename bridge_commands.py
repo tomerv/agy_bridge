@@ -8,6 +8,7 @@ import json
 import logging
 import os
 import time
+from collections.abc import Sequence
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -17,6 +18,7 @@ from telegram import BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, Upd
 from telegram.ext import ContextTypes
 
 from formatters import (
+    DiskUsage,
     format_size,
     format_status_html,
     format_usage_html,
@@ -54,6 +56,149 @@ BOT_COMMANDS = [
 _BOT_COMMAND_HTML_DESCRIPTIONS: dict[str, str] = {
     "new": "Start a fresh conversation in this topic (keeps files &amp; <code>MEMORY.md</code>)",
 }
+
+_IGNORED_DISK_FSTYPES = frozenset(
+    {
+        "squashfs",
+        "iso9660",
+        "udf",
+        "autofs",
+        "ramfs",
+        "tmpfs",
+        "devtmpfs",
+        "overlay",
+        "proc",
+        "sysfs",
+        "devpts",
+        "cgroup",
+        "cgroup2",
+        "mqueue",
+        "hugetlbfs",
+        "debugfs",
+        "tracefs",
+        "securityfs",
+        "pstore",
+        "fusectl",
+        "configfs",
+        "efivarfs",
+        "binfmt_misc",
+        "rpc_pipefs",
+        "nsfs",
+    }
+)
+_IGNORED_DISK_DEVICE_PREFIXES = ("/dev/loop", "/dev/sr", "/dev/fd")
+_IGNORED_DISK_MOUNT_PREFIXES = (
+    "/snap/",
+    "/var/lib/docker/",
+    "/var/lib/containerd/",
+    "/run/",
+    "/proc/",
+    "/sys/",
+    "/dev/",
+)
+_IGNORED_DISK_MOUNTS = frozenset({"/boot/efi", "/snap"})
+
+
+def _stat_dev(path: str | Path) -> int | None:
+    """Return st_dev for a path, or None if unavailable (e.g. broken or mocked mounts)."""
+    try:
+        return os.stat(path).st_dev
+    except OSError:
+        return None
+
+
+def _find_mountpoint(path: Path) -> str:
+    """Resolve a path (or closest existing parent) to its filesystem mountpoint."""
+    try:
+        cur = path.resolve(strict=False)
+    except OSError:
+        cur = path
+    while not cur.exists() and cur != cur.parent:
+        cur = cur.parent
+    cur_dev = _stat_dev(cur)
+    if cur_dev is None:
+        return str(cur)
+    while cur != cur.parent:
+        parent_dev = _stat_dev(cur.parent)
+        if parent_dev is None or parent_dev != cur_dev:
+            break
+        cur = cur.parent
+    return str(cur)
+
+
+def _read_disk_usage(mountpoint: str) -> DiskUsage | None:
+    """Query usage metrics for a mountpoint, skipping empty or unreadable mounts."""
+    try:
+        usage = psutil.disk_usage(mountpoint)
+    except OSError:
+        return None
+    if usage.total <= 0:
+        return None
+    return DiskUsage(
+        mountpoint=mountpoint,
+        used_bytes=int(usage.used),
+        total_bytes=int(usage.total),
+        free_bytes=int(usage.free),
+        pct=float(usage.percent),
+    )
+
+
+def collect_disk_usage(fallback_paths: Sequence[str | Path] = ()) -> list[DiskUsage]:
+    """Collect deduplicated storage metrics for relevant physical mounts."""
+    try:
+        partitions = psutil.disk_partitions(all=False)
+    except OSError:
+        partitions = []
+
+    candidates = [
+        p
+        for p in partitions
+        if p.device
+        and p.mountpoint
+        and (p.fstype or "").lower() not in _IGNORED_DISK_FSTYPES
+        and not p.device.startswith(_IGNORED_DISK_DEVICE_PREFIXES)
+        and p.mountpoint not in _IGNORED_DISK_MOUNTS
+        and not p.mountpoint.startswith(_IGNORED_DISK_MOUNT_PREFIXES)
+    ]
+    # Prefer '/' and shorter mountpoints so canonical mounts beat bind mounts when deduplicating.
+    candidates.sort(key=lambda p: (0 if p.mountpoint == "/" else 1, len(p.mountpoint), p.mountpoint))
+
+    results: list[DiskUsage] = []
+    seen_devices: set[str] = set()
+    seen_st_devs: set[int] = set()
+    for part in candidates:
+        if part.device in seen_devices:
+            continue
+        st_dev = _stat_dev(part.mountpoint)
+        if st_dev is not None and st_dev in seen_st_devs:
+            continue
+        disk = _read_disk_usage(part.mountpoint)
+        if disk is None:
+            continue
+        seen_devices.add(part.device)
+        if st_dev is not None:
+            seen_st_devs.add(st_dev)
+        results.append(disk)
+
+    if not results:
+        seen_mounts: set[str] = set()
+        for raw_path in [*fallback_paths, Path("/")]:
+            mp = _find_mountpoint(Path(raw_path))
+            if mp in seen_mounts:
+                continue
+            st_dev = _stat_dev(mp)
+            if st_dev is not None and st_dev in seen_st_devs:
+                continue
+            disk = _read_disk_usage(mp)
+            if disk is None:
+                continue
+            seen_mounts.add(mp)
+            if st_dev is not None:
+                seen_st_devs.add(st_dev)
+            results.append(disk)
+
+    results.sort(key=lambda d: (0 if d.mountpoint == "/" else 1, d.mountpoint))
+    return results
 
 
 class BridgeCommandsMixin:
@@ -723,6 +868,7 @@ class BridgeCommandsMixin:
             load_str = "n/a"
 
         queue_depth = state.queue.qsize() if state else 0
+        disks = collect_disk_usage(fallback_paths=(ws, self.config.workspaces_dir))
         text = format_status_html(
             label=label,
             uptime=read_uptime_str(),
@@ -731,6 +877,7 @@ class BridgeCommandsMixin:
             mem_used_gib=vm.used / (1024**3),
             mem_total_gib=vm.total / (1024**3),
             mem_pct=vm.percent,
+            disks=disks,
             busy_seconds=busy_seconds,
             queue_depth=queue_depth,
             active_topics=sum(1 for s in self.topics.values() if s.turn_busy),
