@@ -15,7 +15,9 @@ sys.path.insert(0, str(BRIDGE_DIR))
 from config import BridgeConfig  # noqa: E402
 from formatters import (  # noqa: E402
     DiskUsage,
+    describe_watchdog_bootstatus,
     find_depleted_quota,
+    format_reboot_notice_html,
     format_relative_reset,
     format_reset_time,
     format_size,
@@ -23,6 +25,8 @@ from formatters import (  # noqa: E402
     format_usage_html,
     format_weekly_reset,
     progress_bar,
+    read_boot_id,
+    read_watchdog_bootstatus,
     resolve_model_label,
     select_default_model_from_usage,
 )
@@ -397,6 +401,56 @@ class FormattersAndModelsTest(unittest.TestCase):
         assert res_3p is not None
         self.assertEqual(res_3p["buckets"], ["weekly"])
         self.assertIsNone(find_depleted_quota(usage, {"quota_group": "Weekly Disabled Group"}))
+
+    def test_reboot_notice_and_watchdog_bootstatus(self) -> None:
+        self.assertEqual(describe_watchdog_bootstatus(0), "normal / non-watchdog reset")
+        self.assertEqual(describe_watchdog_bootstatus(0x20), "watchdog reset")
+        self.assertEqual(describe_watchdog_bootstatus(0x21), "watchdog reset, overheat")
+        self.assertEqual(describe_watchdog_bootstatus(0xA0), "watchdog reset, flags 0x80")
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            boot_p = root / "boot_id"
+            wdt_p = root / "bootstatus"
+            self.assertIsNone(read_boot_id(boot_p))
+            self.assertIsNone(read_watchdog_bootstatus(wdt_p))
+            boot_p.write_text("  390e70a7-f2b7-415e-9f2c-48fc5503eb2c \n", encoding="utf-8")
+            wdt_p.write_text("32\n", encoding="utf-8")
+            self.assertEqual(read_boot_id(boot_p), "390e70a7-f2b7-415e-9f2c-48fc5503eb2c")
+            self.assertEqual(read_watchdog_bootstatus(wdt_p), 32)
+            wdt_p.write_text("0x20\n", encoding="utf-8")
+            self.assertEqual(read_watchdog_bootstatus(wdt_p), 0x20)
+            wdt_p.write_text("not-an-int", encoding="utf-8")
+            self.assertIsNone(read_watchdog_bootstatus(wdt_p))
+
+        normal_html = format_reboot_notice_html(
+            hostname="gummy",
+            uptime="1m",
+            boot_id="390e70a7-f2b7-415e-9f2c-48fc5503eb2c",
+            bootstatus=0,
+        )
+        self.assertIn("🔄 Host rebooted", normal_html)
+        self.assertIn("<code>0</code> (normal / non-watchdog reset)", normal_html)
+        self.assertIn("<code>390e70a7</code>", normal_html)
+
+        wdt_html = format_reboot_notice_html(
+            hostname="gummy<test>",
+            uptime="0m",
+            boot_id="aaaaaaaa-1111-2222-3333-444444444444",
+            bootstatus=0x20,
+        )
+        self.assertIn("⚠️ Host rebooted — watchdog reset", wdt_html)
+        self.assertIn("<code>gummy&lt;test&gt;</code>", wdt_html)
+        self.assertIn("<code>0x20</code> (watchdog reset)", wdt_html)
+
+        no_wdt_html = format_reboot_notice_html(
+            hostname="gummy",
+            uptime="2m",
+            boot_id="bbbbbbbb-1111-2222-3333-444444444444",
+            bootstatus=None,
+        )
+        self.assertIn("🔄 Host rebooted", no_wdt_html)
+        self.assertNotIn("Watchdog bootstatus", no_wdt_html)
 
 
 if __name__ == "__main__":

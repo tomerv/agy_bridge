@@ -13,7 +13,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
-from telegram.error import BadRequest, RetryAfter
+from telegram.error import BadRequest, RetryAfter, TelegramError
 
 BRIDGE_DIR = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(BRIDGE_DIR))
@@ -42,6 +42,7 @@ from questions import (  # noqa: E402
     format_question_answer,
 )
 from tg_helpers import clear_retry_cooldown, remaining_retry_wait  # noqa: E402
+from workspace_mgr import GENERAL_THREAD_ID  # noqa: E402
 
 
 class TopicQueueTest(unittest.IsolatedAsyncioTestCase):
@@ -1594,6 +1595,60 @@ class DeliverFinalMessageTest(unittest.IsolatedAsyncioTestCase):
             "[Inline buttons: [Open Doc](https://docs.dev)]",
             self.bridge._format_extra_message_context(fwd_btn_msg, "") or "",
         )
+
+    async def test_notify_if_host_rebooted_lifecycle(self) -> None:
+        # 1. First run: seeds last_boot_id without alerting
+        with (
+            mock.patch("bridge.read_boot_id", return_value="boot-1111-aaaa"),
+            mock.patch.object(self.bridge, "_send_html", new=mock.AsyncMock()) as send_mock,
+        ):
+            self.assertFalse(await self.bridge._notify_if_host_rebooted())
+        send_mock.assert_not_awaited()
+        self.assertEqual(self.bridge.store.get_meta("last_boot_id"), "boot-1111-aaaa")
+
+        # 2. Same boot_id (service restart only): no alert
+        with (
+            mock.patch("bridge.read_boot_id", return_value="boot-1111-aaaa"),
+            mock.patch.object(self.bridge, "_send_html", new=mock.AsyncMock()) as send_mock,
+        ):
+            self.assertFalse(await self.bridge._notify_if_host_rebooted())
+        send_mock.assert_not_awaited()
+
+        # 3. Boot ID changed: sends alert to General with decoded watchdog bootstatus
+        with (
+            mock.patch("bridge.read_boot_id", return_value="boot-2222-bbbb"),
+            mock.patch("bridge.read_watchdog_bootstatus", return_value=0x20),
+            mock.patch("bridge.read_uptime_str", return_value="1m"),
+            mock.patch("bridge.socket.gethostname", return_value="gummy"),
+            mock.patch.object(self.bridge, "_send_html", new=mock.AsyncMock()) as send_mock,
+        ):
+            self.assertTrue(await self.bridge._notify_if_host_rebooted())
+        send_mock.assert_awaited_once()
+        tid_arg, msg_arg = send_mock.await_args.args
+        self.assertEqual(tid_arg, GENERAL_THREAD_ID)
+        self.assertIn("watchdog reset", msg_arg)
+        self.assertIn("boot-222", msg_arg)
+        self.assertEqual(self.bridge.store.get_meta("last_boot_id"), "boot-2222-bbbb")
+
+        # 4. Boot ID changed with handled_reboot=True (/reboot): updates meta without duplicating
+        with (
+            mock.patch("bridge.read_boot_id", return_value="boot-3333-cccc"),
+            mock.patch.object(self.bridge, "_send_html", new=mock.AsyncMock()) as send_mock,
+        ):
+            self.assertFalse(await self.bridge._notify_if_host_rebooted(handled_reboot=True))
+        send_mock.assert_not_awaited()
+        self.assertEqual(self.bridge.store.get_meta("last_boot_id"), "boot-3333-cccc")
+
+        # 5. TelegramError preserves previous last_boot_id for retry
+        with (
+            mock.patch("bridge.read_boot_id", return_value="boot-4444-dddd"),
+            mock.patch("bridge.read_watchdog_bootstatus", return_value=0),
+            mock.patch.object(
+                self.bridge, "_send_html", new=mock.AsyncMock(side_effect=TelegramError("down"))
+            ),
+        ):
+            self.assertFalse(await self.bridge._notify_if_host_rebooted())
+        self.assertEqual(self.bridge.store.get_meta("last_boot_id"), "boot-3333-cccc")
 
 
 class CollectDiskUsageTest(unittest.TestCase):

@@ -58,6 +58,87 @@ def read_uptime_str() -> str:
     return " ".join(parts)
 
 
+_WATCHDOG_BOOTSTATUS_FLAGS: tuple[tuple[int, str], ...] = (
+    (0x0020, "watchdog reset"),
+    (0x0001, "overheat"),
+    (0x0002, "fan fault"),
+    (0x0010, "power undervoltage"),
+    (0x0040, "power overvoltage"),
+    (0x0004, "external relay 1"),
+    (0x0008, "external relay 2"),
+)
+
+
+def read_boot_id(path: Path = Path("/proc/sys/kernel/random/boot_id")) -> str | None:
+    """Read Linux kernel per-boot UUID from procfs."""
+    try:
+        raw = path.read_text(encoding="utf-8").strip()
+    except OSError:
+        return None
+    return raw or None
+
+
+def read_watchdog_bootstatus(
+    path: Path = Path("/sys/class/watchdog/watchdog0/bootstatus"),
+) -> int | None:
+    """Read hardware watchdog bootstatus bitmask from sysfs."""
+    try:
+        raw = path.read_text(encoding="utf-8").strip()
+    except OSError:
+        return None
+    if not raw:
+        return None
+    try:
+        return int(raw, 0)
+    except ValueError:
+        return None
+
+
+def describe_watchdog_bootstatus(bootstatus: int) -> str:
+    """Decode Linux WDIOF_* watchdog bootstatus flags into a readable summary."""
+    if bootstatus == 0:
+        return "normal / non-watchdog reset"
+    parts: list[str] = []
+    remaining = bootstatus
+    for bit, desc in _WATCHDOG_BOOTSTATUS_FLAGS:
+        if remaining & bit:
+            parts.append(desc)
+            remaining &= ~bit
+    if remaining:
+        parts.append(f"flags 0x{remaining:x}")
+    return ", ".join(parts)
+
+
+def format_reboot_notice_html(
+    *,
+    hostname: str,
+    uptime: str,
+    boot_id: str,
+    bootstatus: int | None,
+) -> str:
+    """Render Telegram HTML alert when the host boots with a new kernel boot_id."""
+    if bootstatus is not None and (bootstatus & 0x0020):
+        header = "<b>⚠️ Host rebooted — watchdog reset</b>"
+    elif bootstatus is not None and bootstatus != 0:
+        header = "<b>⚠️ Host rebooted</b>"
+    else:
+        header = "<b>🔄 Host rebooted</b>"
+
+    lines = [
+        header,
+        f"  • <b>Host:</b> <code>{html.escape(hostname)}</code>",
+        f"  • <b>Uptime:</b> {html.escape(uptime)}",
+    ]
+    if bootstatus is not None:
+        status_val = f"0x{bootstatus:x}" if bootstatus else "0"
+        desc = describe_watchdog_bootstatus(bootstatus)
+        lines.append(
+            f"  • <b>Watchdog bootstatus:</b> <code>{status_val}</code> ({html.escape(desc)})"
+        )
+    lines.append(f"  • <b>Boot ID:</b> <code>{html.escape(boot_id[:8])}</code>")
+    return "\n".join(lines)
+
+
 def _parse_iso_utc(iso_str: str | None) -> datetime | None:
     """Parse an ISO-8601 timestamp string into a UTC-aware datetime."""
     if not iso_str:

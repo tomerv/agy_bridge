@@ -10,6 +10,7 @@ import logging
 import os
 import secrets
 import signal
+import socket
 import sys
 import time
 from pathlib import Path
@@ -33,7 +34,13 @@ from agy_runner import AgyRunner
 from bridge_commands import BOT_COMMANDS, BridgeCommandsMixin
 from bridge_inbound import BridgeInboundMixin
 from config import EX_CONFIG, BridgeConfig
-from formatters import select_default_model_from_usage
+from formatters import (
+    format_reboot_notice_html,
+    read_boot_id,
+    read_uptime_str,
+    read_watchdog_bootstatus,
+    select_default_model_from_usage,
+)
 from ipc import BridgeIpcServer
 from questions import (
     PendingQuestion,
@@ -556,7 +563,8 @@ class AgyBridge(
             LOGGER.warning("setMyCommands failed (non-fatal): %s", exc)
 
         await self.ipc.start()
-        await self._deliver_pending_startup_notice()
+        pending_kind = await self._deliver_pending_startup_notice()
+        await self._notify_if_host_rebooted(handled_reboot=(pending_kind == "reboot"))
 
         await self.app.start()
         assert self.app.updater is not None
@@ -768,17 +776,17 @@ class AgyBridge(
                 if qitem is not None:
                     await state.queue.put(qitem)
 
-    async def _deliver_pending_startup_notice(self) -> None:
+    async def _deliver_pending_startup_notice(self) -> str | None:
         raw = self.store.get_meta("pending_startup_notice")
         if not raw:
-            return
+            return None
         self.store.delete_meta("pending_startup_notice")
         try:
             info = json.loads(raw)
         except json.JSONDecodeError:
-            return
+            return None
         thread_id = self.workspaces.normalize_thread_id(info.get("thread_id"))
-        kind = info.get("kind", "restart")
+        kind = str(info.get("kind") or "restart")
         msg = (
             "✅ Reboot complete — bridge reconnected and ready."
             if kind == "reboot"
@@ -787,8 +795,49 @@ class AgyBridge(
         try:
             await self._send_plain(thread_id, msg)
             self._log_action("startup_notice_sent", tid=thread_id, kind=kind)
+            return kind
         except TelegramError as exc:
             LOGGER.warning("Failed to deliver startup notice: %s", exc)
+            return None
+
+    async def _notify_if_host_rebooted(self, *, handled_reboot: bool = False) -> bool:
+        """Alert General when Linux boot_id changes outside a handled /reboot turn."""
+        current_boot_id = read_boot_id()
+        if not current_boot_id:
+            return False
+        prev_boot_id = self.store.get_meta("last_boot_id")
+        if not prev_boot_id:
+            # Seed silently on first run so deploying or fresh test DBs don't alert.
+            self.store.set_meta("last_boot_id", current_boot_id)
+            return False
+        if prev_boot_id == current_boot_id:
+            return False
+        if handled_reboot:
+            self.store.set_meta("last_boot_id", current_boot_id)
+            return False
+
+        bootstatus = read_watchdog_bootstatus()
+        msg = format_reboot_notice_html(
+            hostname=socket.gethostname(),
+            uptime=read_uptime_str(),
+            boot_id=current_boot_id,
+            bootstatus=bootstatus,
+        )
+        try:
+            await self._send_html(GENERAL_THREAD_ID, msg)
+        except TelegramError as exc:
+            LOGGER.warning("Failed to deliver host reboot alert: %s", exc)
+            return False
+
+        self.store.set_meta("last_boot_id", current_boot_id)
+        self._log_action(
+            "host_reboot_notified",
+            tid=GENERAL_THREAD_ID,
+            boot_id=current_boot_id[:8],
+            prev_boot_id=prev_boot_id[:8],
+            bootstatus=bootstatus,
+        )
+        return True
 
     async def _deliver_final_message(
         self,
