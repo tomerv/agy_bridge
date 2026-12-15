@@ -16,14 +16,17 @@ from config import BridgeConfig  # noqa: E402
 from formatters import (  # noqa: E402
     DiskUsage,
     describe_watchdog_bootstatus,
+    extract_inline_runtime_error,
     find_depleted_quota,
     format_reboot_notice_html,
     format_relative_reset,
     format_reset_time,
     format_size,
     format_status_html,
+    format_turn_error_markdown,
     format_usage_html,
     format_weekly_reset,
+    is_stale_model_error_text,
     progress_bar,
     read_boot_id,
     read_watchdog_bootstatus,
@@ -451,6 +454,47 @@ class FormattersAndModelsTest(unittest.TestCase):
         )
         self.assertIn("🔄 Host rebooted", no_wdt_html)
         self.assertNotIn("Watchdog bootstatus", no_wdt_html)
+
+    def test_inline_runtime_error_detection_and_turn_error_formatting(self) -> None:
+        self.assertTrue(
+            is_stale_model_error_text(
+                "⚠ failed to construct executor: unknown model key MODEL_PLACEHOLDER_M537: model not found"
+            )
+        )
+        self.assertTrue(is_stale_model_error_text("Unknown model ID: gemini-4-neon-high"))
+        self.assertFalse(is_stale_model_error_text("Normal response discussing models"))
+
+        for sample in (
+            "⚠ agent executor error: generating and executing: unknown model key MODEL_PLACEHOLDER_M537: model not found",
+            "⚠ failed to construct executor: unknown model key MODEL_PLACEHOLDER_M537: model not found",
+            "⚠ NOT_FOUND (code 404): Requested entity was not found.",
+        ):
+            self.assertEqual(extract_inline_runtime_error(sample), sample)
+
+        # Normal replies, multi-line/long text, or after mid-turn output must not match.
+        self.assertIsNone(extract_inline_runtime_error("⚠️ Note: please verify your config before continuing."))
+        self.assertIsNone(extract_inline_runtime_error("⚠ failed to construct executor: " + "x" * 500))
+        self.assertIsNone(
+            extract_inline_runtime_error(
+                "⚠ failed to construct executor: model not found",
+                delivered_mid_turn_count=1,
+            )
+        )
+
+        stale_msg = format_turn_error_markdown(
+            "ERROR",
+            "⚠ failed to construct executor: unknown model key MODEL_PLACEHOLDER_M537: model not found",
+        )
+        self.assertTrue(stale_msg.startswith("❌ agy failed (ERROR):\nfailed to construct executor:"))
+        self.assertIn("/model", stale_msg)
+        self.assertIn("/restart", stale_msg)
+
+        acp_msg = format_turn_error_markdown("ERROR", "ACP session/prompt timed out after 30s")
+        self.assertIn("run /restart", acp_msg)
+
+        tr_msg = format_turn_error_markdown("ERROR", "⚠ NOT_FOUND (code 404): Requested entity was not found.")
+        self.assertIn("transient backend error", tr_msg)
+        self.assertIn("/restart", tr_msg)
 
 
 if __name__ == "__main__":

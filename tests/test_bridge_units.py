@@ -24,6 +24,7 @@ from _test_logging import configure_test_logging  # noqa: E402
 
 configure_test_logging()
 
+from acp_client import AcpError  # noqa: E402
 from bridge import (  # noqa: E402
     MAX_AUTO_RESUME_ATTEMPTS,
     AgyBridge,
@@ -1649,6 +1650,46 @@ class DeliverFinalMessageTest(unittest.IsolatedAsyncioTestCase):
         ):
             self.assertFalse(await self.bridge._notify_if_host_rebooted())
         self.assertEqual(self.bridge.store.get_meta("last_boot_id"), "boot-3333-cccc")
+
+    async def test_execute_agy_turn_handles_acp_error_cleanly(self) -> None:
+        state = self.bridge._get_topic_state(42)
+        sent_texts: list[str] = []
+
+        async def fake_send(*args: object, **kwargs: object) -> SimpleNamespace:
+            if len(args) >= 4:
+                sent_texts.append(str(args[3]))
+            return SimpleNamespace(message_id=700 + len(sent_texts))
+
+        with (
+            mock.patch.object(
+                self.bridge.runner,
+                "run_turn",
+                new=mock.AsyncMock(side_effect=AcpError("Unknown model ID: gemini-4-neon-high")),
+            ),
+            mock.patch("bridge.send_message_safe", new=mock.AsyncMock(side_effect=fake_send)),
+            mock.patch("status_updater.send_message_safe", new=mock.AsyncMock(side_effect=fake_send)),
+            mock.patch.object(
+                type(self.bridge.app.bot),
+                "delete_message",
+                new=mock.AsyncMock(return_value=True),
+            ),
+        ):
+            await self.bridge._execute_agy_turn(
+                state,
+                "hi",
+                thinking_status="🧠 Thinking...",
+                empty_success_msg="✅ Done.",
+                dispatch_outbox=False,
+            )
+
+        self.assertFalse(state.turn_busy)
+        self.assertEqual(self.bridge.store.list_active_turns(), [])
+        joined = "\n".join(sent_texts)
+        self.assertIn("agy failed (ERROR)", joined)
+        self.assertIn("Unknown model ID: gemini-4-neon-high", joined)
+        self.assertIn("/model", joined)
+        self.assertIn("/restart", joined)
+        self.assertNotIn("Internal bridge error", joined)
 
 
 class CollectDiskUsageTest(unittest.TestCase):

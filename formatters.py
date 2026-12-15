@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import html
+import re
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -440,3 +441,54 @@ def find_depleted_quota(
                 "reset_ts": chosen_ts,
             }
     return None
+
+
+_STALE_MODEL_ERROR_RE = re.compile(
+    r"(?:unknown model (?:id|key)\b|model not found\b|failed to construct executor\b)",
+    re.IGNORECASE,
+)
+_INLINE_RUNTIME_ERROR_RE = re.compile(
+    r"^⚠\uFE0F?\s+(?:failed to construct executor:|agent executor error:|(?:NOT_FOUND|INTERNAL|UNAVAILABLE)\s*\(code\s*\d+\):)",
+    re.IGNORECASE,
+)
+
+
+def is_stale_model_error_text(text: str | None) -> bool:
+    """Return True if an error indicates missing/stale model keys in `agy acp`."""
+    return bool(text and _STALE_MODEL_ERROR_RE.search(text))
+
+
+def extract_inline_runtime_error(
+    final_text: str | None,
+    *,
+    delivered_mid_turn_count: int = 0,
+) -> str | None:
+    """Detect short `⚠ ...` runtime error banners emitted inside response text."""
+    if not final_text or delivered_mid_turn_count > 0:
+        return None
+    stripped = final_text.strip()
+    if not stripped.startswith("⚠") or len(stripped) > 500 or stripped.count("\n") > 2:
+        return None
+    if _STALE_MODEL_ERROR_RE.search(stripped) or _INLINE_RUNTIME_ERROR_RE.match(stripped):
+        return stripped
+    return None
+
+
+def format_turn_error_markdown(status: str, error: str) -> str:
+    """Format a failed turn error banner with an actionable user recovery hint."""
+    raw = (error or "").strip()
+    clean_error = re.sub(r"^⚠\uFE0F?\s*", "", raw).strip() or raw or "unknown error"
+    msg = f"❌ agy failed ({status}):\n{clean_error}"
+    lower = clean_error.lower()
+    if is_stale_model_error_text(clean_error):
+        hint = (
+            "💡 The shared `agy` process may have a stale model list (or this model was renamed/removed). "
+            "Try resending your message, switching models with /model, or running /restart."
+        )
+    elif any(tok in lower for tok in ("agy acp", "timed out", "stdout closed", "exited (")):
+        hint = "💡 If this keeps happening, run /restart to reset the bridge and `agy` service."
+    elif re.search(r"(?:NOT_FOUND|INTERNAL|UNAVAILABLE)\s*\(code\s*\d+\)", clean_error, re.IGNORECASE):
+        hint = "💡 This looks like a transient backend error — try resending your message (or run /restart if it persists)."
+    else:
+        return msg
+    return f"{msg}\n\n{hint}"

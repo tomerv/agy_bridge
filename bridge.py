@@ -30,12 +30,15 @@ from telegram.ext import (
     filters,
 )
 
-from agy_runner import AgyRunner
+from acp_client import AcpError
+from agy_runner import AgyRunner, AgyTurnResult
 from bridge_commands import BOT_COMMANDS, BridgeCommandsMixin
 from bridge_inbound import BridgeInboundMixin
 from config import EX_CONFIG, BridgeConfig
 from formatters import (
+    extract_inline_runtime_error,
     format_reboot_notice_html,
+    format_turn_error_markdown,
     read_boot_id,
     read_uptime_str,
     read_watchdog_bootstatus,
@@ -1146,7 +1149,8 @@ class AgyBridge(
                 )
                 try:
                     await self._send_plain(
-                        state.thread_id, f"⚠️ Internal bridge error: {err_text}"
+                        state.thread_id,
+                        f"⚠️ Internal bridge error: {err_text}\n\n💡 If this persists, run /restart to reset the service.",
                     )
                 except Exception:
                     pass
@@ -1304,18 +1308,35 @@ class AgyBridge(
                     model=model_label,
                     prompt_len=len(effective_prompt),
                 )
-                result = await self.runner.run_turn(
-                    prompt=effective_prompt,
-                    workspace_dir=ws,
-                    thread_id=tid,
-                    conversation_id=conv_id,
-                    model_spec=model_spec,
-                    on_start=_on_start,
-                    on_conversation_id=_on_conv_id,
-                    on_progress=updater.on_progress,
-                    on_mid_turn_text=_on_mid_turn_text,
-                    thinking_status=thinking_status,
-                )
+                try:
+                    result = await self.runner.run_turn(
+                        prompt=effective_prompt,
+                        workspace_dir=ws,
+                        thread_id=tid,
+                        conversation_id=conv_id,
+                        model_spec=model_spec,
+                        on_start=_on_start,
+                        on_conversation_id=_on_conv_id,
+                        on_progress=updater.on_progress,
+                        on_mid_turn_text=_on_mid_turn_text,
+                        thinking_status=thinking_status,
+                    )
+                except (AcpError, TimeoutError) as exc:
+                    err_text = format_exception_text(exc)
+                    LOGGER.warning("Turn failed in topic %s: %s", tid, err_text)
+                    result = AgyTurnResult(
+                        conversation_id=conv_id,
+                        final_text="",
+                        status="ERROR",
+                        duration_seconds=max(
+                            0.0,
+                            time.monotonic() - (state.active_started_at or time.monotonic()),
+                        ),
+                        total_tokens=None,
+                        error=err_text,
+                        cancelled=False,
+                        exit_code=1,
+                    )
             finally:
                 state.turn_busy = False
                 state.active_kind = None
@@ -1419,6 +1440,16 @@ class AgyBridge(
                     )
                     return
 
+            if not result.cancelled and not result.error and result.final_text:
+                inline_err = extract_inline_runtime_error(
+                    result.final_text,
+                    delivered_mid_turn_count=getattr(result, "delivered_mid_turn_count", 0),
+                )
+                if inline_err is not None:
+                    result.error = inline_err
+                    result.status = "ERROR"
+                    result.final_text = ""
+
             new_artifacts = (
                 self.workspaces.diff_outbox(
                     ws, before_snap, exclude_sent=state.sent_artifacts_this_turn
@@ -1447,7 +1478,7 @@ class AgyBridge(
             elif result.final_text:
                 reply_raw = result.final_text + (f"\n\n⚠️ {result.error}" if result.error else "")
             elif result.error:
-                reply_raw = f"❌ agy failed ({result.status}):\n{result.error}"
+                reply_raw = format_turn_error_markdown(result.status, result.error)
             elif new_artifacts:
                 reply_raw = f"✅ Done (sending {len(new_artifacts)} file(s))."
             else:

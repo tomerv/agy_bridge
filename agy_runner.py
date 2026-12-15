@@ -846,6 +846,12 @@ class AgyRunner:
         if self._acp is not None:
             await self._acp.stop()
 
+    async def _recycle_acp_if_binary_updated(
+        self, reason: str = "binary_updated_after_cli"
+    ) -> None:
+        if self._acp is not None:
+            await self._acp.recycle_if_stale(reason=reason)
+
     async def run_turn(
         self,
         prompt: str,
@@ -878,6 +884,38 @@ class AgyRunner:
         if self._acp is not None and conversation_id:
             await self._acp.close_session(conversation_id)
 
+        try:
+            return await self._run_cli_turn(
+                prompt=prompt,
+                workspace_dir=workspace_dir,
+                thread_id=thread_id,
+                conversation_id=conversation_id,
+                model_spec=model_spec,
+                on_start=on_start,
+                on_conversation_id=on_conversation_id,
+                on_progress=on_progress,
+                on_mid_turn_text=on_mid_turn_text,
+                mid_turn_text_idle_seconds=mid_turn_text_idle_seconds,
+                thinking_status=thinking_status,
+            )
+        finally:
+            await self._recycle_acp_if_binary_updated("binary_updated_after_cli")
+
+    async def _run_cli_turn(
+        self,
+        *,
+        prompt: str,
+        workspace_dir: Path,
+        thread_id: int,
+        conversation_id: str | None,
+        model_spec: dict[str, Any] | None,
+        on_start: Callable[[Any], None] | None,
+        on_conversation_id: Callable[[str], Awaitable[None]] | None,
+        on_progress: Callable[[str], Awaitable[None]] | None,
+        on_mid_turn_text: Callable[[str], Awaitable[None]] | None,
+        mid_turn_text_idle_seconds: float,
+        thinking_status: str,
+    ) -> AgyTurnResult:
         cmd = [self.agy_bin, "-p", prompt, "--output-format", "stream-json"]
         if conversation_id:
             cmd.extend(["--conversation", conversation_id])
@@ -1171,19 +1209,22 @@ class AgyRunner:
     async def get_usage(self, cwd: Path | None = None, *, timeout: float = 30.0) -> dict[str, Any]:
         """Execute `agy -p /usage --output-format stream-json` and parse group quotas."""
         env = _build_child_env()
-        proc = await asyncio.create_subprocess_exec(
-            self.agy_bin,
-            "-p",
-            "/usage",
-            "--output-format",
-            "stream-json",
-            cwd=str(cwd) if cwd else None,
-            env=env,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-            limit=STREAM_BUFFER_LIMIT,
-        )
-        stdout_b, stderr_b = await _communicate_with_timeout(proc, timeout, "agy /usage")
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                self.agy_bin,
+                "-p",
+                "/usage",
+                "--output-format",
+                "stream-json",
+                cwd=str(cwd) if cwd else None,
+                env=env,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                limit=STREAM_BUFFER_LIMIT,
+            )
+            stdout_b, stderr_b = await _communicate_with_timeout(proc, timeout, "agy /usage")
+        finally:
+            await self._recycle_acp_if_binary_updated("binary_updated_after_usage")
         stdout_txt = stdout_b.decode("utf-8", errors="replace")
         stderr_txt = stderr_b.decode("utf-8", errors="replace").strip()
 
@@ -1282,19 +1323,22 @@ class AgyRunner:
     async def get_usage_raw(self, cwd: Path | None = None, *, timeout: float = 30.0) -> str:
         """Execute `agy -p /usage --output-format json` and return raw output without parsing."""
         env = _build_child_env()
-        proc = await asyncio.create_subprocess_exec(
-            self.agy_bin,
-            "-p",
-            "/usage",
-            "--output-format",
-            "json",
-            cwd=str(cwd) if cwd else None,
-            env=env,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-            limit=STREAM_BUFFER_LIMIT,
-        )
-        stdout_b, stderr_b = await _communicate_with_timeout(proc, timeout, "agy /usage")
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                self.agy_bin,
+                "-p",
+                "/usage",
+                "--output-format",
+                "json",
+                cwd=str(cwd) if cwd else None,
+                env=env,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                limit=STREAM_BUFFER_LIMIT,
+            )
+            stdout_b, stderr_b = await _communicate_with_timeout(proc, timeout, "agy /usage")
+        finally:
+            await self._recycle_acp_if_binary_updated("binary_updated_after_usage_raw")
         stdout_txt = stdout_b.decode("utf-8", errors="replace").strip()
         stderr_txt = stderr_b.decode("utf-8", errors="replace").strip()
         if stdout_txt:
@@ -1312,14 +1356,17 @@ class AgyRunner:
     async def list_models(self, *, timeout: float = 30.0) -> list[tuple[str, str]]:
         """Run `agy models` and return [(slug, display_label), ...]."""
         env = _build_child_env()
-        proc = await asyncio.create_subprocess_exec(
-            self.agy_bin,
-            "models",
-            env=env,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
-        stdout_b, _ = await _communicate_with_timeout(proc, timeout, "agy models")
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                self.agy_bin,
+                "models",
+                env=env,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            stdout_b, _ = await _communicate_with_timeout(proc, timeout, "agy models")
+        finally:
+            await self._recycle_acp_if_binary_updated("binary_updated_after_models")
         raw = stdout_b.decode("utf-8", errors="replace")
         models: list[tuple[str, str]] = []
         for raw_line in raw.splitlines():
