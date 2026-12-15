@@ -201,6 +201,13 @@ class FormattersAndModelsTest(unittest.TestCase):
                     "five_hour_pct": 100.0,
                     "five_hour_reset": "2026-12-01T10:32:01Z",
                 },
+                {
+                    "name": "Full Missing Reset",
+                    "five_hour_pct": 100.0,
+                    "five_hour_reset": None,
+                    "weekly_pct": 98.0,
+                    "weekly_reset": "2026-12-05T12:00:00Z",
+                },
             ]
         }
         rendered = format_usage_html(usage, threshold=20.0, now=now)
@@ -232,6 +239,16 @@ class FormattersAndModelsTest(unittest.TestCase):
             "    resets in 3h",
             rendered,
         )
+        self.assertIn(
+            "<b>Full Missing Reset</b>\n"
+            "  • <b>5h:</b> <b>100%</b>\n"
+            "    <code>▓▓▓▓▓▓▓▓▓▓</code>\n"
+            "  • <b>Weekly:</b> <b>98%</b>\n"
+            "    <code>▓▓▓▓▓▓▓▓▓▓</code>\n"
+            "    resets Dec 05 12:00 UTC",
+            rendered,
+        )
+        self.assertNotIn("resets —", rendered)
 
     def test_select_default_model_from_usage_thresholds(self) -> None:
         cfg = self._cfg(threshold=20.0)

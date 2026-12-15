@@ -435,7 +435,9 @@ def format_status_html(
 def _should_omit_reset_line(
     pct: float, reset_iso: str | None, ref: datetime
 ) -> bool:
-    """Suppress 'resets soon' when a bucket is at 100% and reset_time is now or in the past."""
+    """Suppress reset line when reset_time is missing/empty, or at 100% with past/now reset_time."""
+    if not reset_iso or not str(reset_iso).strip():
+        return True
     if round(pct) < 100:
         return False
     dt = _parse_iso_utc(reset_iso)
