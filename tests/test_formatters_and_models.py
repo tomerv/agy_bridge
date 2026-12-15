@@ -14,10 +14,12 @@ sys.path.insert(0, str(BRIDGE_DIR))
 
 from config import BridgeConfig  # noqa: E402
 from formatters import (  # noqa: E402
+    AcpStatusInfo,
     DiskUsage,
     describe_watchdog_bootstatus,
     extract_inline_runtime_error,
     find_depleted_quota,
+    format_duration_str,
     format_reboot_notice_html,
     format_relative_reset,
     format_reset_time,
@@ -29,6 +31,7 @@ from formatters import (  # noqa: E402
     is_stale_model_error_text,
     progress_bar,
     read_boot_id,
+    read_git_rev,
     read_watchdog_bootstatus,
     resolve_model_label,
     select_default_model_from_usage,
@@ -495,6 +498,125 @@ class FormattersAndModelsTest(unittest.TestCase):
         tr_msg = format_turn_error_markdown("ERROR", "⚠ NOT_FOUND (code 404): Requested entity was not found.")
         self.assertIn("transient backend error", tr_msg)
         self.assertIn("/restart", tr_msg)
+
+    def test_format_duration_str_and_read_git_rev(self) -> None:
+        self.assertEqual(format_duration_str(-5), "0s")
+        self.assertEqual(format_duration_str(42), "42s")
+        self.assertEqual(format_duration_str(125), "2m")
+        self.assertEqual(format_duration_str(7200), "2h")
+        self.assertEqual(format_duration_str(7320), "2h 2m")
+        self.assertEqual(format_duration_str(90061), "1d 1h 1m")
+
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            self.assertIsNone(read_git_rev(repo))
+
+            git_dir = repo / ".git"
+            (git_dir / "refs" / "heads").mkdir(parents=True)
+            (git_dir / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+            (git_dir / "refs" / "heads" / "main").write_text(
+                "ABCDEF1234567890abcdef1234567890abcdef12\n", encoding="utf-8"
+            )
+            self.assertEqual(read_git_rev(repo), "abcdef1")
+
+            # packed-refs fallback when loose ref absent
+            (git_dir / "refs" / "heads" / "main").unlink()
+            (git_dir / "packed-refs").write_text(
+                "# pack-refs\n1234567890abcdef1234567890abcdef12345678 refs/heads/main\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(read_git_rev(repo), "1234567")
+
+            # Detached HEAD
+            (git_dir / "HEAD").write_text(
+                "9876543210fedcba9876543210fedcba98765432\n", encoding="utf-8"
+            )
+            self.assertEqual(read_git_rev(repo), "9876543")
+
+    def test_format_status_html_bridge_agy_and_quota_hold(self) -> None:
+        base_kwargs = {
+            "label": "General",
+            "uptime": "1d 2h 3m",
+            "cpu_pct": 10.0,
+            "load_str": "0.10, 0.20, 0.30",
+            "mem_used_gib": 2.0,
+            "mem_total_gib": 8.0,
+            "mem_pct": 25.0,
+            "busy_seconds": None,
+            "queue_depth": 0,
+            "active_topics": 1,
+            "model_label": "Orchestrator: Neon Medium + Hydrogen Medium",
+            "workspace": "/home/agy/workspaces/general",
+            "conv_id": "conv-abc",
+        }
+        healthy = format_status_html(
+            **base_kwargs,
+            bridge_uptime="3h 15m",
+            bridge_pid=4242,
+            bridge_rev="1ae27f5",
+            agy_cli_version="1.5.31",
+            acp_status=AcpStatusInfo(
+                enabled=True,
+                running=True,
+                version="1.5.31",
+                uptime_seconds=11700.0,
+                pid=4250,
+                sessions=2,
+            ),
+            update_check_summary="every 4h (next in 2h 10m)",
+            quota_hold_summary="paused (auto-resume in 45m)",
+        )
+        self.assertIn("<b>🤖 Bridge &amp; agy</b>", healthy)
+        self.assertIn(
+            "<b>Bridge:</b> up 3h 15m · rev <code>1ae27f5</code> · PID <code>4242</code>",
+            healthy,
+        )
+        self.assertIn("<b>agy CLI:</b> <code>1.5.31</code>", healthy)
+        self.assertIn(
+            "<b>agy ACP:</b> 🟢 <code>1.5.31</code> · up 3h 15m · 2 sessions · PID <code>4250</code>",
+            healthy,
+        )
+        self.assertIn("<b>Updates:</b> every 4h (next in 2h 10m)", healthy)
+        self.assertIn("<b>Quota hold:</b> ⏸️ paused (auto-resume in 45m)", healthy)
+
+        stale = format_status_html(
+            **base_kwargs,
+            agy_cli_version="1.5.31",
+            acp_status=AcpStatusInfo(
+                enabled=True,
+                running=True,
+                version="1.5.30",
+                uptime_seconds=60.0,
+                pid=99,
+                sessions=1,
+                binary_updated=True,
+            ),
+        )
+        self.assertIn("🟡 <code>1.5.30</code> (stale — recycles when idle) · up 1m · 1 session", stale)
+
+        mismatch = format_status_html(
+            **base_kwargs,
+            agy_cli_version="1.5.31",
+            acp_status=AcpStatusInfo(
+                enabled=True, running=True, version="1.5.30", sessions=0
+            ),
+        )
+        self.assertIn("🟡 <code>1.5.30</code> (version mismatch)", mismatch)
+
+        idle_acp = format_status_html(
+            **base_kwargs,
+            agy_cli_version="1.5.31",
+            acp_status=AcpStatusInfo(enabled=True, running=False),
+        )
+        self.assertIn("<b>agy ACP:</b> ⚪ idle / not started", idle_acp)
+
+        cli_mode = format_status_html(
+            **base_kwargs,
+            agy_cli_version=None,
+            acp_status=AcpStatusInfo(enabled=False, running=False),
+        )
+        self.assertIn("<b>agy CLI:</b> <i>unknown</i>", cli_mode)
+        self.assertIn("<b>agy ACP:</b> <i>disabled (CLI mode)</i>", cli_mode)
 
 
 if __name__ == "__main__":

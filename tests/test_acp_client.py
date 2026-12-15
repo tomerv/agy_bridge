@@ -250,7 +250,7 @@ for raw in sys.stdin:
 
     if method == "initialize":
         log_event({"method": "initialize"})
-        send({"jsonrpc": "2.0", "id": req_id, "result": {"protocolVersion": 1, "agentCapabilities": {"loadSession": True}}})
+        send({"jsonrpc": "2.0", "id": req_id, "result": {"protocolVersion": 1, "agentCapabilities": {"loadSession": True}, "agentInfo": {"name": "Fake ACP", "version": "1.5.31"}}})
     elif method == "session/new":
         seq[0] += 1
         sid = f"acp-sess-{os.getpid()}-{seq[0]}"
@@ -873,6 +873,40 @@ class AcpClientTest(unittest.IsolatedAsyncioTestCase):
             self.assertNotEqual(client._proc.pid, pid1)
             self.assertTrue(any("Checking for agy updates" in p for p in progress_seen))
             self.assertTrue(any("Restarting agy service and retrying" in p for p in progress_seen))
+        finally:
+            await client.stop()
+
+    async def test_status_snapshot_reports_version_uptime_sessions_and_stale(self) -> None:
+        client = AcpClient(agy_bin=str(self.fake_bin), sock_path=self.sock_path)
+        try:
+            snap_init = client.status_snapshot()
+            self.assertTrue(snap_init.enabled)
+            self.assertFalse(snap_init.running)
+
+            r = await client.run_turn("hello status", self.ws1, 1)
+            self.assertEqual(r.status, "SUCCESS")
+
+            snap_live = client.status_snapshot()
+            self.assertTrue(snap_live.enabled)
+            self.assertTrue(snap_live.running)
+            self.assertEqual(snap_live.version, "1.5.31")
+            self.assertIsNotNone(snap_live.pid)
+            self.assertGreaterEqual(snap_live.sessions, 1)
+            self.assertIsNotNone(snap_live.uptime_seconds)
+            self.assertFalse(snap_live.binary_updated)
+
+            tmp_bin = self.root / "fake-agy.v2"
+            tmp_bin.write_text(_FAKE_ACP_BIN + "\n# v2\n", encoding="utf-8")
+            tmp_bin.chmod(0o755)
+            tmp_bin.replace(self.fake_bin)
+
+            snap_stale = client.status_snapshot()
+            self.assertTrue(snap_stale.running)
+            self.assertTrue(snap_stale.binary_updated)
+
+            await client.stop()
+            snap_stopped = client.status_snapshot()
+            self.assertFalse(snap_stopped.running)
         finally:
             await client.stop()
 

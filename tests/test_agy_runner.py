@@ -747,6 +747,32 @@ sys.exit(1)
                     self.assertTrue(await runner._try_update_on_stale_model())
                     self.assertFalse(await runner._try_update_on_stale_model())
                     self.assertEqual(upd_mock.await_count, 1)
+
+                # 6. update_agy records last_update_at / last_update_result and get_cached_agy_version
+                # caches by binary fingerprint until the binary changes on disk.
+                runner2 = AgyRunner(agy_bin=str(fake_agy), use_acp=False)
+                self.assertFalse(runner2.get_acp_status().enabled)
+                res_rec = await runner2.update_agy(reason="telemetry", recycle_acp=False)
+                self.assertIsNotNone(runner2.last_update_at)
+                self.assertIs(runner2.last_update_result, res_rec)
+                with mock.patch.object(
+                    runner2,
+                    "get_agy_version",
+                    wraps=runner2.get_agy_version,
+                ) as ver_spy:
+                    v1 = await runner2.get_cached_agy_version()
+                    v2 = await runner2.get_cached_agy_version()
+                    self.assertEqual(v1, "1.5.31")
+                    self.assertEqual(v2, "1.5.31")
+                    self.assertEqual(ver_spy.await_count, 0)
+
+                    tmp_b = root / "fake-agy.v2"
+                    tmp_b.write_text(_make_script("1.5.32"), encoding="utf-8")
+                    tmp_b.chmod(0o755)
+                    tmp_b.replace(fake_agy)
+                    v3 = await runner2.get_cached_agy_version()
+                    self.assertEqual(v3, "1.5.32")
+                    self.assertEqual(ver_spy.await_count, 1)
             finally:
                 if saved_disable is None:
                     os.environ.pop("AGY_CLI_DISABLE_AUTO_UPDATE", None)

@@ -19,6 +19,7 @@ from telegram.ext import ContextTypes
 
 from formatters import (
     DiskUsage,
+    format_duration_str,
     format_size,
     format_status_html,
     format_usage_html,
@@ -45,7 +46,7 @@ BOT_COMMANDS = [
     BotCommand("resume", "Resume a paused quota hold immediately (with queued messages)"),
     BotCommand("new", "Start a fresh conversation in this topic (keeps files & MEMORY.md)"),
     BotCommand("compact", "Compact the current topic conversation history"),
-    BotCommand("status", "Show system load, topic session, model, and queue status"),
+    BotCommand("status", "Show system, bridge, agy/ACP versions, and topic status"),
     BotCommand("files", "List or re-send artifacts in this topic's outbox"),
     BotCommand("usage", "Show model quota usage (/usage raw for raw JSON)"),
     BotCommand("model", "View or switch the model / Orchestrator pair for this topic"),
@@ -841,6 +842,29 @@ class BridgeCommandsMixin:
             msg = f"Cleared {cleared} queued item(s)." if cleared else "Nothing is running in this topic."
             await self._send_plain(thread_id, msg)
 
+    def _format_update_check_summary(self) -> str:
+        interval = getattr(self.config, "agy_update_check_interval", 0.0)
+        if interval <= 0:
+            return "disabled"
+        every = format_duration_str(interval)
+        if self.runner.last_update_at is not None and self.runner.last_update_result is not None:
+            ago = format_duration_str(max(0.0, time.monotonic() - self.runner.last_update_at))
+            res = self.runner.last_update_result
+            if res.updated:
+                if res.before_version and res.after_version and res.before_version != res.after_version:
+                    outcome = f"updated {res.before_version} → {res.after_version}"
+                else:
+                    outcome = "updated"
+            elif res.ok:
+                outcome = "up to date"
+            else:
+                outcome = "failed"
+            return f"every {every} (last {ago} ago: {outcome})"
+        if self._next_update_check_at is not None:
+            rem = format_duration_str(max(0.0, self._next_update_check_at - time.monotonic()))
+            return f"every {every} (next in {rem})"
+        return f"every {every}"
+
     async def _cmd_status(self, thread_id: int) -> None:
         t0 = time.monotonic()
         ws = self._ensure_topic_provisioned(thread_id)
@@ -869,6 +893,19 @@ class BridgeCommandsMixin:
 
         queue_depth = state.queue.qsize() if state else 0
         disks = collect_disk_usage(fallback_paths=(ws, self.config.workspaces_dir))
+        agy_cli_version = await self.runner.get_cached_agy_version(timeout=5.0)
+        acp_status = self.runner.get_acp_status()
+        bridge_uptime = format_duration_str(max(0.0, time.monotonic() - self._started_at))
+
+        quota_hold_summary: str | None = None
+        hold = self.store.get_quota_hold(thread_id)
+        if hold is not None:
+            if hold.get("auto_resume"):
+                rem = format_duration_str(max(0.0, float(hold["reset_at"]) - time.time()))
+                quota_hold_summary = f"paused (auto-resume in {rem})"
+            else:
+                quota_hold_summary = "paused (manual /resume)"
+
         text = format_status_html(
             label=label,
             uptime=read_uptime_str(),
@@ -878,6 +915,13 @@ class BridgeCommandsMixin:
             mem_total_gib=vm.total / (1024**3),
             mem_pct=vm.percent,
             disks=disks,
+            bridge_uptime=bridge_uptime,
+            bridge_pid=os.getpid(),
+            bridge_rev=self._bridge_rev,
+            agy_cli_version=agy_cli_version,
+            acp_status=acp_status,
+            update_check_summary=self._format_update_check_summary(),
+            quota_hold_summary=quota_hold_summary,
             busy_seconds=busy_seconds,
             queue_depth=queue_depth,
             active_topics=sum(1 for s in self.topics.values() if s.turn_busy),
@@ -891,6 +935,9 @@ class BridgeCommandsMixin:
             tid=thread_id,
             queue_depth=queue_depth,
             busy_seconds=busy_seconds,
+            agy_cli_version=agy_cli_version,
+            acp_running=acp_status.running,
+            acp_version=acp_status.version,
             elapsed_ms=round((time.monotonic() - t0) * 1000, 1),
         )
 

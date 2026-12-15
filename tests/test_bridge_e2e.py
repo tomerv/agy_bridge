@@ -434,7 +434,7 @@ if args and args[0] == "acp":
         rid = msg.get("id")
         p = msg.get("params") or {}
         if m == "initialize":
-            acp_send({"jsonrpc": "2.0", "id": rid, "result": {"protocolVersion": 1}})
+            acp_send({"jsonrpc": "2.0", "id": rid, "result": {"protocolVersion": 1, "agentInfo": {"name": "Fake ACP", "version": "1.5.99"}}})
         elif m == "session/new":
             sess_seq[0] += 1
             cdir = p.get("cwd", "")

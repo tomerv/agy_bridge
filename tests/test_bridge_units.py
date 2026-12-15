@@ -1785,6 +1785,92 @@ class DeliverFinalMessageTest(unittest.IsolatedAsyncioTestCase):
             {"timeout": 90.0, "reason": "periodic", "recycle_acp": True},
         )
 
+    async def test_cmd_status_includes_bridge_agy_acp_update_and_quota_hold(self) -> None:
+        from formatters import AcpStatusInfo
+
+        self.bridge.config.agy_update_check_interval = 14400.0
+        self.bridge._bridge_rev = "1ae27f5"
+        self.bridge._started_at = time.monotonic() - 3720.0
+        self.bridge._next_update_check_at = time.monotonic() + 7200.0
+        self.bridge._ensure_topic_provisioned(42, label="DevOps")
+        self.bridge.store.upsert_quota_hold(
+            42,
+            kind="prompt",
+            prompt="continue",
+            steered=False,
+            had_work=True,
+            outbox_snap={},
+            quota_group="Gemini Models",
+            reset_at=time.time() + 1800.0,
+            auto_resume=True,
+            retry_count=0,
+            notice_msg_id=None,
+            reason_text="quota exhausted",
+        )
+
+        acp_info = AcpStatusInfo(
+            enabled=True,
+            running=True,
+            version="1.5.31",
+            uptime_seconds=1800.0,
+            pid=9876,
+            sessions=3,
+        )
+        sent_html: list[str] = []
+
+        async def _capture_html(tid: int, body: str, **kwargs: object) -> None:
+            sent_html.append(body)
+
+        with (
+            mock.patch.object(
+                self.bridge.runner,
+                "get_cached_agy_version",
+                new=mock.AsyncMock(return_value="1.5.31"),
+            ),
+            mock.patch.object(
+                self.bridge.runner,
+                "get_acp_status",
+                return_value=acp_info,
+            ),
+            mock.patch.object(self.bridge, "_send_html", side_effect=_capture_html),
+        ):
+            await self.bridge._cmd_status(42)
+
+        self.assertEqual(len(sent_html), 1)
+        out = sent_html[0]
+        self.assertIn("<b>🤖 Bridge &amp; agy</b>", out)
+        self.assertIn("rev <code>1ae27f5</code>", out)
+        self.assertIn("<b>agy CLI:</b> <code>1.5.31</code>", out)
+        self.assertIn("🟢 <code>1.5.31</code> · up 30m · 3 sessions · PID <code>9876</code>", out)
+        self.assertIn("<b>Updates:</b> every 4h (next in ", out)
+        self.assertIn("<b>Quota hold:</b> ⏸️ paused (auto-resume in ", out)
+
+        # Once last_update_result is populated, summary reflects outcome instead of next-in countdown.
+        self.bridge.runner.last_update_at = time.monotonic() - 120.0
+        self.bridge.runner.last_update_result = AgyUpdateResult(
+            ok=True,
+            updated=False,
+            before_version="1.5.31",
+            after_version="1.5.31",
+        )
+        sent_html.clear()
+        with (
+            mock.patch.object(
+                self.bridge.runner,
+                "get_cached_agy_version",
+                new=mock.AsyncMock(return_value="1.5.31"),
+            ),
+            mock.patch.object(
+                self.bridge.runner,
+                "get_acp_status",
+                return_value=acp_info,
+            ),
+            mock.patch.object(self.bridge, "_send_html", side_effect=_capture_html),
+        ):
+            await self.bridge._cmd_status(42)
+
+        self.assertIn("<b>Updates:</b> every 4h (last 2m ago: up to date)", sent_html[0])
+
 
 class CollectDiskUsageTest(unittest.TestCase):
     def test_filters_dedupes_sorts_and_handles_errors(self) -> None:

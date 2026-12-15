@@ -40,6 +40,7 @@ from formatters import (
     format_reboot_notice_html,
     format_turn_error_markdown,
     read_boot_id,
+    read_git_rev,
     read_uptime_str,
     read_watchdog_bootstatus,
     select_default_model_from_usage,
@@ -112,6 +113,9 @@ class AgyBridge(
         self._batches: dict[tuple[str, Any], _PendingBatch] = {}
         self._quota_timers: dict[int, asyncio.Task[None]] = {}
         self._update_check_task: asyncio.Task[None] | None = None
+        self._started_at: float = time.monotonic()
+        self._bridge_rev: str | None = read_git_rev(Path(__file__).resolve().parent)
+        self._next_update_check_at: float | None = None
         self._quota_buffer_seconds: float = 15.0
         self._questions = QuestionStore()
         self._pending_topic_notes: dict[int, list[str]] = {}
@@ -593,42 +597,48 @@ class AgyBridge(
         interval = self.config.agy_update_check_interval
         if interval <= 0:
             return
-        while not self._stop_event.is_set():
-            try:
-                await asyncio.wait_for(self._stop_event.wait(), timeout=interval)
-                break
-            except asyncio.TimeoutError:
-                pass
-            except asyncio.CancelledError:
-                raise
-            if self._stop_event.is_set():
-                break
-            try:
-                res = await self.runner.update_agy(
-                    timeout=90.0, reason="periodic", recycle_acp=True
-                )
-                self._log_action(
-                    "agy_update_check",
-                    reason="periodic",
-                    ok=res.ok,
-                    updated=res.updated,
-                    before_version=res.before_version,
-                    after_version=res.after_version,
-                    error=res.error,
-                    level=(logging.INFO if res.ok else logging.WARNING),
-                )
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:
-                err_text = format_exception_text(exc)
-                LOGGER.warning("Periodic agy update check failed: %s", err_text)
-                self._log_action(
-                    "agy_update_check",
-                    reason="periodic",
-                    ok=False,
-                    error=err_text,
-                    level=logging.WARNING,
-                )
+        try:
+            while not self._stop_event.is_set():
+                self._next_update_check_at = time.monotonic() + interval
+                try:
+                    await asyncio.wait_for(self._stop_event.wait(), timeout=interval)
+                    break
+                except asyncio.TimeoutError:
+                    pass
+                except asyncio.CancelledError:
+                    raise
+                finally:
+                    self._next_update_check_at = None
+                if self._stop_event.is_set():
+                    break
+                try:
+                    res = await self.runner.update_agy(
+                        timeout=90.0, reason="periodic", recycle_acp=True
+                    )
+                    self._log_action(
+                        "agy_update_check",
+                        reason="periodic",
+                        ok=res.ok,
+                        updated=res.updated,
+                        before_version=res.before_version,
+                        after_version=res.after_version,
+                        error=res.error,
+                        level=(logging.INFO if res.ok else logging.WARNING),
+                    )
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    err_text = format_exception_text(exc)
+                    LOGGER.warning("Periodic agy update check failed: %s", err_text)
+                    self._log_action(
+                        "agy_update_check",
+                        reason="periodic",
+                        ok=False,
+                        error=err_text,
+                        level=logging.WARNING,
+                    )
+        finally:
+            self._next_update_check_at = None
 
     async def stop(self) -> None:
         self._stop_event.set()

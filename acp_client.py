@@ -21,7 +21,11 @@ from agy_runner import (
     _format_timeout_seconds,
     binary_fingerprint as _binary_fingerprint,
 )
-from formatters import extract_inline_runtime_error, is_stale_model_error_text
+from formatters import (
+    AcpStatusInfo,
+    extract_inline_runtime_error,
+    is_stale_model_error_text,
+)
 from trace_log import TraceLogger, preview_text
 
 LOGGER = logging.getLogger("agy-bridge.acp")
@@ -94,6 +98,8 @@ class AcpClient:
         self._idle_task: asyncio.Task[None] | None = None
         self._cancel_tasks: set[asyncio.Task[None]] = set()
         self._started_bin_fp: tuple[int, int, int, int] | None = None
+        self._started_version: str | None = None
+        self._started_at: float | None = None
         self._recycle_when_idle = False
 
     def _trace_event(
@@ -126,6 +132,26 @@ class AcpClient:
             pass
         return True
 
+    def status_snapshot(self) -> AcpStatusInfo:
+        """Return a synchronous snapshot of the shared `agy acp` process status."""
+        if not self.is_running:
+            return AcpStatusInfo(enabled=True, running=False)
+        uptime_s = (
+            max(0.0, time.monotonic() - self._started_at)
+            if self._started_at is not None
+            else None
+        )
+        return AcpStatusInfo(
+            enabled=True,
+            running=True,
+            version=self._started_version,
+            uptime_seconds=uptime_s,
+            pid=self._proc.pid if self._proc is not None else None,
+            sessions=len(self._sessions),
+            active_turns=self._active_turns,
+            binary_updated=self.is_binary_updated(),
+            recycle_pending=self._recycle_when_idle,
+        )
     def is_binary_updated(self) -> bool:
         """Return True if the `agy` binary on disk changed since `agy acp` started."""
         if not self.is_running or self._started_bin_fp is None:
@@ -214,6 +240,8 @@ class AcpClient:
             old_proc = self._proc
             self._proc = None
             self._started_bin_fp = None
+            self._started_version = None
+            self._started_at = None
             self._sessions.clear()
             await self._cleanup_dead_tasks()
             if old_proc is not None and old_proc.returncode is None:
@@ -250,7 +278,7 @@ class AcpClient:
             self._stderr_task = asyncio.create_task(self._stderr_loop(proc))
 
             try:
-                await self._request(
+                init_res = await self._request(
                     "initialize",
                     {
                         "protocolVersion": 1,
@@ -259,9 +287,19 @@ class AcpClient:
                     },
                     timeout=30.0,
                 )
+                agent_info = (
+                    init_res.get("agentInfo") if isinstance(init_res, dict) else None
+                )
+                raw_ver = (
+                    agent_info.get("version") if isinstance(agent_info, dict) else None
+                )
+                ver = str(raw_ver or "").strip() if raw_ver else ""
+                self._started_version = ver or None
+                self._started_at = time.monotonic()
                 self._trace_event(
                     "acp_start_ready",
                     pid=proc.pid,
+                    version=self._started_version,
                     elapsed_ms=round((time.monotonic() - start_t0) * 1000, 1),
                 )
             except asyncio.CancelledError:
@@ -460,6 +498,8 @@ class AcpClient:
                 err = AcpProcessError(detail)
                 self._proc = None
                 self._started_bin_fp = None
+                self._started_version = None
+                self._started_at = None
                 self._sessions.clear()
                 for fut in list(self._pending_rpcs.values()):
                     if not fut.done():
@@ -497,6 +537,8 @@ class AcpClient:
 
         self._sessions.clear()
         self._started_bin_fp = None
+        self._started_version = None
+        self._started_at = None
         proc = self._proc
         self._proc = None
 

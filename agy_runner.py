@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
+from formatters import AcpStatusInfo
 from trace_log import TraceLogger, preview_text
 
 LOGGER = logging.getLogger("agy-bridge.runner")
@@ -834,6 +835,9 @@ class AgyRunner:
         self._update_lock = asyncio.Lock()
         self._last_stale_update_at: float = 0.0
         self._stale_update_cooldown_seconds: float = 300.0
+        self._version_cache: tuple[tuple[int, int, int, int], str] | None = None
+        self.last_update_at: float | None = None
+        self.last_update_result: AgyUpdateResult | None = None
         self._acp: Any = None
         if use_acp:
             from acp_client import AcpClient
@@ -899,6 +903,12 @@ class AgyRunner:
         if self._acp is not None:
             await self._acp.recycle_if_stale(reason=reason)
 
+    def get_acp_status(self) -> AcpStatusInfo:
+        """Return current shared `agy acp` process status (or disabled if CLI mode)."""
+        if self._acp is None:
+            return AcpStatusInfo(enabled=False, running=False)
+        return self._acp.status_snapshot()
+
     async def get_agy_version(self, *, timeout: float = 10.0) -> str | None:
         """Return the installed `agy --version` string, or None if unavailable."""
         env = _build_child_env()
@@ -912,16 +922,30 @@ class AgyRunner:
             )
             stdout_b, _ = await _communicate_with_timeout(proc, timeout, "agy --version")
         except (OSError, TimeoutError, RuntimeError):
+            self._version_cache = None
             return None
         if proc.returncode != 0:
+            self._version_cache = None
             return None
         lines = _clean_cli_lines(stdout_b.decode("utf-8", errors="replace"))
         if not lines:
+            self._version_cache = None
             return None
         ver = lines[0]
         if len(ver) > 64 or ver.startswith("{"):
+            self._version_cache = None
             return None
+        fp = binary_fingerprint(self.agy_bin)
+        if fp is not None:
+            self._version_cache = (fp, ver)
         return ver
+
+    async def get_cached_agy_version(self, *, timeout: float = 10.0) -> str | None:
+        """Return `agy --version`, cached by resolved binary fingerprint."""
+        fp = binary_fingerprint(self.agy_bin)
+        if fp is not None and self._version_cache is not None and self._version_cache[0] == fp:
+            return self._version_cache[1]
+        return await self.get_agy_version(timeout=timeout)
 
     async def update_agy(
         self,
@@ -964,6 +988,8 @@ class AgyRunner:
                         output="",
                         error=str(exc) or type(exc).__name__,
                     )
+                    self.last_update_at = time.monotonic()
+                    self.last_update_result = res
                     self._trace_event(
                         "agy_update",
                         reason=reason,
@@ -1006,6 +1032,8 @@ class AgyRunner:
                     output=combined_out,
                     error=err_msg,
                 )
+                self.last_update_at = time.monotonic()
+                self.last_update_result = res
                 self._trace_event(
                     "agy_update",
                     reason=reason,

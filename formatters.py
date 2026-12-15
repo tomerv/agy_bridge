@@ -24,6 +24,21 @@ class DiskUsage:
     pct: float
 
 
+@dataclass(frozen=True)
+class AcpStatusInfo:
+    """Snapshot of the shared `agy acp` subprocess state for `/status` display."""
+
+    enabled: bool
+    running: bool
+    version: str | None = None
+    uptime_seconds: float | None = None
+    pid: int | None = None
+    sessions: int = 0
+    active_turns: int = 0
+    binary_updated: bool = False
+    recycle_pending: bool = False
+
+
 def progress_bar(pct: float, width: int = 10) -> str:
     """Render a compact Unicode bar for 0..100 percentages."""
     clamped = max(0.0, min(100.0, pct))
@@ -57,6 +72,73 @@ def read_uptime_str() -> str:
         parts.append(f"{hours}h")
     parts.append(f"{mins}m")
     return " ".join(parts)
+
+
+_HEX_CHARS = frozenset("0123456789abcdefABCDEF")
+
+
+def format_duration_str(seconds: float) -> str:
+    """Format an elapsed or remaining duration concisely (e.g. '42s', '5m', '3h 12m', '1d 2h 0m')."""
+    secs = max(0, int(seconds))
+    if secs < 60:
+        return f"{secs}s"
+    if secs < 3600:
+        return f"{secs // 60}m"
+    if secs < 86400:
+        hours, rem = divmod(secs, 3600)
+        mins = rem // 60
+        return f"{hours}h {mins}m" if mins else f"{hours}h"
+    days, rem = divmod(secs, 86400)
+    hours, rem = divmod(rem, 3600)
+    mins = rem // 60
+    return f"{days}d {hours}h {mins}m"
+
+
+def _extract_short_sha(raw: str) -> str | None:
+    candidate = raw.strip()
+    if len(candidate) >= 7 and all(ch in _HEX_CHARS for ch in candidate):
+        return candidate[:7].lower()
+    return None
+
+
+def read_git_rev(repo_dir: Path) -> str | None:
+    """Return the 7-char short git commit SHA for `repo_dir`, or None if unavailable."""
+    git_dir = repo_dir / ".git"
+    try:
+        head_text = (git_dir / "HEAD").read_text(encoding="utf-8").strip()
+    except OSError:
+        return None
+    if not head_text:
+        return None
+    if not head_text.startswith("ref: "):
+        return _extract_short_sha(head_text)
+
+    ref_name = head_text[5:].strip()
+    if not ref_name:
+        return None
+    try:
+        ref_path = (git_dir / ref_name).resolve()
+        if ref_path.is_file():
+            sha = _extract_short_sha(ref_path.read_text(encoding="utf-8"))
+            if sha:
+                return sha
+    except OSError:
+        pass
+
+    packed = git_dir / "packed-refs"
+    try:
+        for raw_line in packed.read_text(encoding="utf-8").splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#") or line.startswith("^"):
+                continue
+            parts = line.split(None, 1)
+            if len(parts) == 2 and parts[1].strip() == ref_name:
+                sha = _extract_short_sha(parts[0])
+                if sha:
+                    return sha
+    except OSError:
+        pass
+    return None
 
 
 _WATCHDOG_BOOTSTATUS_FLAGS: tuple[tuple[int, str], ...] = (
@@ -214,6 +296,43 @@ def _format_storage_pair(used_bytes: int, total_bytes: int) -> str:
     return f"{used_bytes / divisor:.1f}/{total_bytes / divisor:.1f} {unit}"
 
 
+def _format_acp_status_line(
+    acp_status: AcpStatusInfo, agy_cli_version: str | None
+) -> str:
+    if not acp_status.enabled:
+        return "<i>disabled (CLI mode)</i>"
+    if not acp_status.running:
+        return "⚪ idle / not started"
+
+    version_mismatch = bool(
+        agy_cli_version and acp_status.version and agy_cli_version != acp_status.version
+    )
+    is_warn = acp_status.binary_updated or acp_status.recycle_pending or version_mismatch
+    badge = "🟡" if is_warn else "🟢"
+    ver_html = (
+        f"<code>{html.escape(acp_status.version)}</code>"
+        if acp_status.version
+        else "<i>unknown</i>"
+    )
+    if acp_status.binary_updated:
+        suffix = " (stale — recycles when idle)"
+    elif version_mismatch:
+        suffix = " (version mismatch)"
+    elif acp_status.recycle_pending:
+        suffix = " (recycle queued)"
+    else:
+        suffix = ""
+
+    details = [f"{badge} {ver_html}{suffix}"]
+    if acp_status.uptime_seconds is not None:
+        details.append(f"up {html.escape(format_duration_str(acp_status.uptime_seconds))}")
+    sess_lbl = "session" if acp_status.sessions == 1 else "sessions"
+    details.append(f"{acp_status.sessions} {sess_lbl}")
+    if acp_status.pid is not None:
+        details.append(f"PID <code>{acp_status.pid}</code>")
+    return " · ".join(details)
+
+
 def format_status_html(
     *,
     label: str,
@@ -224,6 +343,13 @@ def format_status_html(
     mem_total_gib: float,
     mem_pct: float,
     disks: Sequence[DiskUsage] = (),
+    bridge_uptime: str | None = None,
+    bridge_pid: int | None = None,
+    bridge_rev: str | None = None,
+    agy_cli_version: str | None = None,
+    acp_status: AcpStatusInfo | None = None,
+    update_check_summary: str | None = None,
+    quota_hold_summary: str | None = None,
     busy_seconds: int | None,
     queue_depth: int,
     active_topics: int,
@@ -254,6 +380,43 @@ def format_status_html(
                 f"    <code>{html.escape(disk.mountpoint)}</code>: "
                 f"<code>{disk_bar}</code> {pair} ({disk.pct:.0f}%)"
             )
+
+    has_bridge_section = any(
+        val is not None
+        for val in (
+            bridge_uptime,
+            bridge_pid,
+            bridge_rev,
+            agy_cli_version,
+            acp_status,
+            update_check_summary,
+        )
+    )
+    if has_bridge_section:
+        lines.extend(["", "<b>🤖 Bridge &amp; agy</b>"])
+        bridge_parts: list[str] = []
+        if bridge_uptime:
+            bridge_parts.append(f"up {html.escape(bridge_uptime)}")
+        if bridge_rev:
+            bridge_parts.append(f"rev <code>{html.escape(bridge_rev)}</code>")
+        if bridge_pid is not None:
+            bridge_parts.append(f"PID <code>{bridge_pid}</code>")
+        if bridge_parts:
+            lines.append(f"  • <b>Bridge:</b> {' · '.join(bridge_parts)}")
+        if agy_cli_version is not None or acp_status is not None:
+            cli_html = (
+                f"<code>{html.escape(agy_cli_version)}</code>"
+                if agy_cli_version
+                else "<i>unknown</i>"
+            )
+            lines.append(f"  • <b>agy CLI:</b> {cli_html}")
+        if acp_status is not None:
+            lines.append(
+                f"  • <b>agy ACP:</b> {_format_acp_status_line(acp_status, agy_cli_version)}"
+            )
+        if update_check_summary:
+            lines.append(f"  • <b>Updates:</b> {html.escape(update_check_summary)}")
+
     lines.extend(
         [
             "",
@@ -264,6 +427,8 @@ def format_status_html(
             f"  • <b>Session:</b> {conv_display}",
         ]
     )
+    if quota_hold_summary:
+        lines.append(f"  • <b>Quota hold:</b> ⏸️ {html.escape(quota_hold_summary)}")
     return "\n".join(lines)
 
 
