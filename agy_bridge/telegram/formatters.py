@@ -10,7 +10,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from config import BridgeConfig
+from agy_bridge.core.config import BridgeConfig
 
 
 @dataclass(frozen=True)

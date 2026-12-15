@@ -9,7 +9,10 @@ from typing import TYPE_CHECKING, Any
 
 from telegram.error import BadRequest, RetryAfter
 
-from tg_helpers import (
+from agy_bridge.core.topic_state import TopicState
+from agy_bridge.core.trace import preview_text
+from agy_bridge.core.workspace import GENERAL_THREAD_ID
+from agy_bridge.telegram.helpers import (
     chat_action_thread_kwargs,
     edit_message_safe,
     markdown_to_telegram_html,
@@ -17,12 +20,9 @@ from tg_helpers import (
     remaining_retry_wait,
     send_message_safe,
 )
-from topic_state import TopicState
-from trace_log import preview_text
-from workspace_mgr import GENERAL_THREAD_ID
 
 if TYPE_CHECKING:
-    from bridge import AgyBridge
+    from agy_bridge.core.app import AgyBridge
 
 LOGGER = logging.getLogger("agy-bridge")
 

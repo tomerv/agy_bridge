@@ -16,9 +16,9 @@ BRIDGE_DIR = Path(__file__).resolve().parent.parent
 if str(BRIDGE_DIR) not in sys.path:
     sys.path.insert(0, str(BRIDGE_DIR))
 
-from agy_runner import TurnProgressTracker, _decode_transcript_arg  # noqa: E402
-from tg_helpers import markdown_to_telegram_html  # noqa: E402
-from trace_log import preview_text  # noqa: E402
+from agy_bridge.agy.runner import TurnProgressTracker, _decode_transcript_arg  # noqa: E402
+from agy_bridge.core.trace import preview_text  # noqa: E402
+from agy_bridge.telegram.helpers import markdown_to_telegram_html  # noqa: E402
 
 DEFAULT_TRACE_PATH = Path("/home/agy/.local/share/agy-bridge/trace.jsonl")
 DEFAULT_BRAIN_DIR = Path("/home/agy/.gemini/antigravity-cli/brain")

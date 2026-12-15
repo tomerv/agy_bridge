@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from tg_helpers import (
+from agy_bridge.telegram.helpers import (
     extract_message_text,
     extract_quote_text,
     render_message_entities,

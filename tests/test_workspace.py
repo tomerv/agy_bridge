@@ -17,7 +17,7 @@ from _test_logging import configure_test_logging  # noqa: E402
 
 configure_test_logging()
 
-from workspace_mgr import GENERAL_THREAD_ID, WorkspaceManager  # noqa: E402
+from agy_bridge.core.workspace import GENERAL_THREAD_ID, WorkspaceManager  # noqa: E402
 
 
 class WorkspaceManagerTest(unittest.TestCase):

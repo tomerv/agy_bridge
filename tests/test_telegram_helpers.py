@@ -20,9 +20,9 @@ from _test_logging import configure_test_logging  # noqa: E402
 
 configure_test_logging()
 
-import tg_helpers  # noqa: E402
+from agy_bridge.telegram import helpers as tg_helpers  # noqa: E402
 from telegram.error import BadRequest, NetworkError, RetryAfter, TimedOut  # noqa: E402
-from tg_helpers import (  # noqa: E402
+from agy_bridge.telegram.helpers import (  # noqa: E402
     MAX_BOT_FILE_BYTES,
     MAX_PHOTO_BYTES,
     chat_action_thread_kwargs,

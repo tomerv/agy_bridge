@@ -13,9 +13,7 @@ from typing import Any
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.error import BadRequest
 
-from formatters import find_depleted_quota
-from tg_helpers import edit_message_safe, format_exception_text
-from topic_state import (
+from agy_bridge.core.topic_state import (
     MAX_AUTO_RESUME_ATTEMPTS,
     QUOTA_DEFAULT_WAIT_SECONDS,
     QUOTA_RESUME_IN_PROGRESS_PROMPT,
@@ -29,6 +27,8 @@ from topic_state import (
     is_quota_warning_candidate,
     parse_quota_exceeded,
 )
+from agy_bridge.telegram.formatters import find_depleted_quota
+from agy_bridge.telegram.helpers import edit_message_safe, format_exception_text
 
 LOGGER = logging.getLogger("agy-bridge")
 

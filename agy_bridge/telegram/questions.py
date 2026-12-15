@@ -9,7 +9,7 @@ from typing import Any
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 
-from tg_helpers import markdown_to_telegram_html
+from agy_bridge.telegram.helpers import markdown_to_telegram_html
 
 
 @dataclass

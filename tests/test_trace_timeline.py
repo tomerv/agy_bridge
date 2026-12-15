@@ -16,7 +16,7 @@ for p in (str(BRIDGE_DIR), str(TOOLS_DIR)):
         sys.path.insert(0, p)
 
 import trace_timeline  # noqa: E402
-from trace_log import preview_text  # noqa: E402
+from agy_bridge.core.trace import preview_text  # noqa: E402
 
 
 def _extract_embedded_json(html_text: str) -> tuple[list[dict], dict]:

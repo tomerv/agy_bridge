@@ -22,10 +22,10 @@ from _test_logging import configure_test_logging  # noqa: E402
 
 configure_test_logging()
 
-from acp_client import AcpClient, AcpProcessError  # noqa: E402
-from agy_runner import AgyRunner  # noqa: E402
-from config import DEFAULT_MODELS_CONFIG  # noqa: E402
-from trace_log import TraceLogger  # noqa: E402
+from agy_bridge.agy.acp import AcpClient, AcpProcessError  # noqa: E402
+from agy_bridge.agy.runner import AgyRunner  # noqa: E402
+from agy_bridge.core.config import DEFAULT_MODELS_CONFIG  # noqa: E402
+from agy_bridge.core.trace import TraceLogger  # noqa: E402
 
 _FAKE_ACP_BIN = """#!/usr/bin/env python3
 import json

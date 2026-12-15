@@ -10,7 +10,7 @@ from pathlib import Path
 GENERAL_THREAD_ID = 1
 
 _SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
-_AGENTS_TEMPLATE_PATH = Path(__file__).resolve().with_name("AGENTS.template.md")
+_AGENTS_TEMPLATE_PATH = Path(__file__).resolve().parents[2] / "AGENTS.template.md"
 
 _MEMORY_TEMPLATE = """# Memory
 

@@ -15,8 +15,10 @@ from typing import Any
 from telegram import Bot
 from telegram.error import BadRequest
 
-from store import SessionStore
-from tg_helpers import (
+from agy_bridge.core.store import SessionStore
+from agy_bridge.core.trace import TraceLogger, format_trace_fields, preview_text
+from agy_bridge.core.workspace import GENERAL_THREAD_ID, WorkspaceManager
+from agy_bridge.telegram.helpers import (
     copy_messages_safe,
     create_forum_topic_safe,
     delete_messages_safe,
@@ -28,8 +30,6 @@ from tg_helpers import (
     send_message_safe,
     split_text,
 )
-from trace_log import TraceLogger, format_trace_fields, preview_text
-from workspace_mgr import GENERAL_THREAD_ID, WorkspaceManager
 
 LOGGER = logging.getLogger("agy-bridge.ipc")
 BOT_DELETE_MAX_AGE_SECONDS = 48 * 3600

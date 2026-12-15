@@ -22,10 +22,10 @@ from _test_logging import configure_test_logging  # noqa: E402
 
 configure_test_logging()
 
-from acp_client import AcpClient  # noqa: E402
-from bridge import AgyBridge, TopicState, _TurnStatusUpdater  # noqa: E402
-from config import DEFAULT_MODELS_CONFIG, BridgeConfig  # noqa: E402
-from trace_log import TraceLogger, preview_text  # noqa: E402
+from agy_bridge.agy.acp import AcpClient  # noqa: E402
+from agy_bridge.core.app import AgyBridge, TopicState, _TurnStatusUpdater  # noqa: E402
+from agy_bridge.core.config import DEFAULT_MODELS_CONFIG, BridgeConfig  # noqa: E402
+from agy_bridge.core.trace import TraceLogger, preview_text  # noqa: E402
 
 _FAKE_ACP_TRACE_BIN = """#!/usr/bin/env python3
 import json
@@ -342,10 +342,10 @@ class BridgeStatusTraceTest(unittest.IsolatedAsyncioTestCase):
 
             try:
                 with (
-                    mock.patch("status_updater.send_message_safe", side_effect=fake_send),
-                    mock.patch("status_updater.edit_message_safe", new=mock.AsyncMock(return_value=True)),
-                    mock.patch("bridge.send_message_safe", side_effect=fake_send),
-                    mock.patch("bridge.edit_message_safe", new=mock.AsyncMock(return_value=True)),
+                    mock.patch("agy_bridge.telegram.status_card.send_message_safe", side_effect=fake_send),
+                    mock.patch("agy_bridge.telegram.status_card.edit_message_safe", new=mock.AsyncMock(return_value=True)),
+                    mock.patch("agy_bridge.core.app.send_message_safe", side_effect=fake_send),
+                    mock.patch("agy_bridge.core.app.edit_message_safe", new=mock.AsyncMock(return_value=True)),
                     mock.patch.object(
                         type(bridge.app.bot),
                         "delete_message",
@@ -441,13 +441,13 @@ class BridgeStatusTraceTest(unittest.IsolatedAsyncioTestCase):
                 with (
                     self.assertLogs("agy-bridge", level="INFO") as bridge_logs,
                     self.assertLogs("agy-bridge.ipc", level="INFO") as ipc_logs,
-                    mock.patch("bridge.send_message_safe", side_effect=fake_send),
-                    mock.patch("bridge_commands.send_message_safe", side_effect=fake_send),
+                    mock.patch("agy_bridge.core.app.send_message_safe", side_effect=fake_send),
+                    mock.patch("agy_bridge.telegram.commands.send_message_safe", side_effect=fake_send),
                     mock.patch(
-                        "bridge_commands.edit_message_safe",
+                        "agy_bridge.telegram.commands.edit_message_safe",
                         new=mock.AsyncMock(side_effect=fake_send),
                     ),
-                    mock.patch("ipc.send_message_safe", side_effect=fake_send),
+                    mock.patch("agy_bridge.core.ipc.send_message_safe", side_effect=fake_send),
                     mock.patch.object(
                         bridge.runner,
                         "get_usage",

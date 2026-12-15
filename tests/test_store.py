@@ -17,7 +17,7 @@ from _test_logging import configure_test_logging  # noqa: E402
 
 configure_test_logging()
 
-from store import MAX_MESSAGES_PER_TOPIC, SessionStore  # noqa: E402
+from agy_bridge.core.store import MAX_MESSAGES_PER_TOPIC, SessionStore  # noqa: E402
 
 
 class StoreTest(unittest.TestCase):

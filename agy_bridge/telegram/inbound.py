@@ -12,22 +12,22 @@ from typing import Any
 from telegram import Update
 from telegram.ext import ContextTypes
 
-from tg_context import _format_local_ts
-from tg_helpers import (
+from agy_bridge.core.topic_state import (
+    QueueItem,
+    _edit_source_msgs,
+    _PendingBatch,
+    _render_prompt_from_parts,
+)
+from agy_bridge.core.trace import preview_text
+from agy_bridge.core.workspace import GENERAL_THREAD_ID
+from agy_bridge.telegram.context import _format_local_ts
+from agy_bridge.telegram.helpers import (
     edit_message_safe,
     extract_message_metadata,
     extract_message_text,
     format_exception_text,
     render_message_entities,
 )
-from topic_state import (
-    QueueItem,
-    _edit_source_msgs,
-    _PendingBatch,
-    _render_prompt_from_parts,
-)
-from trace_log import preview_text
-from workspace_mgr import GENERAL_THREAD_ID
 
 LOGGER = logging.getLogger("agy-bridge")
 

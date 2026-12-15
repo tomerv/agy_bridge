@@ -24,9 +24,9 @@ from _test_logging import configure_test_logging  # noqa: E402
 
 configure_test_logging()
 
-from acp_client import AcpError  # noqa: E402
-from agy_runner import AgyUpdateResult  # noqa: E402
-from bridge import (  # noqa: E402
+from agy_bridge.agy.acp import AcpError  # noqa: E402
+from agy_bridge.agy.runner import AgyUpdateResult  # noqa: E402
+from agy_bridge.core.app import (  # noqa: E402
     MAX_AUTO_RESUME_ATTEMPTS,
     AgyBridge,
     QueueItem,
@@ -36,15 +36,15 @@ from bridge import (  # noqa: E402
     _TurnStatusUpdater,
     parse_quota_exceeded,
 )
-from bridge_commands import collect_disk_usage  # noqa: E402
-from config import DEFAULT_MODELS_CONFIG, BridgeConfig  # noqa: E402
-from questions import (  # noqa: E402
+from agy_bridge.core.config import DEFAULT_MODELS_CONFIG, BridgeConfig  # noqa: E402
+from agy_bridge.core.workspace import GENERAL_THREAD_ID  # noqa: E402
+from agy_bridge.telegram.commands import collect_disk_usage  # noqa: E402
+from agy_bridge.telegram.questions import (  # noqa: E402
     PendingQuestion,
     QuestionStore,
     format_question_answer,
 )
-from tg_helpers import clear_retry_cooldown, remaining_retry_wait  # noqa: E402
-from workspace_mgr import GENERAL_THREAD_ID  # noqa: E402
+from agy_bridge.telegram.helpers import clear_retry_cooldown, remaining_retry_wait  # noqa: E402
 
 
 class TopicQueueTest(unittest.IsolatedAsyncioTestCase):
@@ -179,11 +179,11 @@ class DeliverFinalMessageTest(unittest.IsolatedAsyncioTestCase):
         self.bridge.store.note_message_id(42, 100)
         with (
             mock.patch(
-                "bridge.send_message_safe",
+                "agy_bridge.core.app.send_message_safe",
                 new=mock.AsyncMock(return_value=SimpleNamespace(message_id=101)),
             ) as send_mock,
             mock.patch(
-                "bridge.edit_message_safe",
+                "agy_bridge.core.app.edit_message_safe",
                 new=mock.AsyncMock(),
             ) as edit_mock,
             mock.patch.object(
@@ -208,11 +208,11 @@ class DeliverFinalMessageTest(unittest.IsolatedAsyncioTestCase):
         self.bridge.store.note_message_id(42, 200)
         with (
             mock.patch(
-                "bridge.send_message_safe",
+                "agy_bridge.core.app.send_message_safe",
                 new=mock.AsyncMock(return_value=SimpleNamespace(message_id=201)),
             ) as send_mock,
             mock.patch(
-                "bridge.edit_message_safe",
+                "agy_bridge.core.app.edit_message_safe",
                 new=mock.AsyncMock(),
             ) as edit_mock,
             mock.patch.object(
@@ -233,7 +233,7 @@ class DeliverFinalMessageTest(unittest.IsolatedAsyncioTestCase):
         self.bridge.store.note_message_id(42, 300)
         with (
             mock.patch(
-                "bridge.send_message_safe",
+                "agy_bridge.core.app.send_message_safe",
                 new=mock.AsyncMock(side_effect=RetryAfter(2)),
             ),
             mock.patch.object(
@@ -255,11 +255,11 @@ class DeliverFinalMessageTest(unittest.IsolatedAsyncioTestCase):
         try:
             with (
                 mock.patch(
-                    "status_updater.send_message_safe",
+                    "agy_bridge.telegram.status_card.send_message_safe",
                     new=mock.AsyncMock(return_value=SimpleNamespace(message_id=401)),
                 ) as send_mock,
                 mock.patch(
-                    "status_updater.edit_message_safe",
+                    "agy_bridge.telegram.status_card.edit_message_safe",
                     new=mock.AsyncMock(return_value=True),
                 ) as edit_mock,
             ):
@@ -313,8 +313,8 @@ class DeliverFinalMessageTest(unittest.IsolatedAsyncioTestCase):
 
         try:
             with (
-                mock.patch("status_updater.send_message_safe", side_effect=fake_send),
-                mock.patch("status_updater.edit_message_safe", side_effect=slow_edit),
+                mock.patch("agy_bridge.telegram.status_card.send_message_safe", side_effect=fake_send),
+                mock.patch("agy_bridge.telegram.status_card.edit_message_safe", side_effect=slow_edit),
                 mock.patch.object(
                     type(self.bridge.app.bot),
                     "delete_message",
@@ -363,8 +363,8 @@ class DeliverFinalMessageTest(unittest.IsolatedAsyncioTestCase):
             return SimpleNamespace(message_id=777)
 
         with (
-            mock.patch("status_updater.send_message_safe", side_effect=slow_initial_send),
-            mock.patch("status_updater.edit_message_safe", new=mock.AsyncMock(return_value=True)),
+            mock.patch("agy_bridge.telegram.status_card.send_message_safe", side_effect=slow_initial_send),
+            mock.patch("agy_bridge.telegram.status_card.edit_message_safe", new=mock.AsyncMock(return_value=True)),
         ):
             await updater2.on_progress("Starting...")
             await send_started.wait()
@@ -391,8 +391,8 @@ class DeliverFinalMessageTest(unittest.IsolatedAsyncioTestCase):
 
         try:
             with (
-                mock.patch("status_updater.send_message_safe", side_effect=fake_send),
-                mock.patch("status_updater.edit_message_safe", side_effect=fast_edit),
+                mock.patch("agy_bridge.telegram.status_card.send_message_safe", side_effect=fake_send),
+                mock.patch("agy_bridge.telegram.status_card.edit_message_safe", side_effect=fast_edit),
                 mock.patch.object(
                     type(self.bridge.app.bot),
                     "send_chat_action",
@@ -469,7 +469,7 @@ class DeliverFinalMessageTest(unittest.IsolatedAsyncioTestCase):
 
             try:
                 with (
-                    mock.patch("status_updater.send_message_safe", side_effect=send_gen),
+                    mock.patch("agy_bridge.telegram.status_card.send_message_safe", side_effect=send_gen),
                     mock.patch.object(
                         type(bridge2.app.bot),
                         "send_chat_action",
@@ -521,7 +521,7 @@ class DeliverFinalMessageTest(unittest.IsolatedAsyncioTestCase):
 
             try:
                 with (
-                    mock.patch("status_updater.send_message_safe", side_effect=send_re),
+                    mock.patch("agy_bridge.telegram.status_card.send_message_safe", side_effect=send_re),
                     mock.patch.object(
                         type(bridge2.app.bot),
                         "delete_message",
@@ -558,7 +558,7 @@ class DeliverFinalMessageTest(unittest.IsolatedAsyncioTestCase):
             try:
                 with (
                     mock.patch(
-                        "status_updater.send_message_safe",
+                        "agy_bridge.telegram.status_card.send_message_safe",
                         new=mock.AsyncMock(return_value=SimpleNamespace(message_id=1101)),
                     ),
                     mock.patch.object(
@@ -589,7 +589,7 @@ class DeliverFinalMessageTest(unittest.IsolatedAsyncioTestCase):
             try:
                 with (
                     mock.patch(
-                        "status_updater.send_message_safe",
+                        "agy_bridge.telegram.status_card.send_message_safe",
                         new=mock.AsyncMock(return_value=SimpleNamespace(message_id=1201)),
                     ),
                     mock.patch.object(
@@ -645,7 +645,7 @@ class DeliverFinalMessageTest(unittest.IsolatedAsyncioTestCase):
         state.turn_busy = True
         state.active_kind = "prompt"
         with mock.patch(
-            "bridge.send_message_safe",
+            "agy_bridge.core.app.send_message_safe",
             new=mock.AsyncMock(return_value=SimpleNamespace(message_id=501)),
         ) as send_mock:
             await self.bridge._enqueue_control(42, "compact", "", None)
@@ -688,7 +688,7 @@ class DeliverFinalMessageTest(unittest.IsolatedAsyncioTestCase):
         run_compact = mock.MagicMock()
         state.active_run = run_compact
         with mock.patch(
-            "bridge.send_message_safe",
+            "agy_bridge.core.app.send_message_safe",
             new=mock.AsyncMock(return_value=SimpleNamespace(message_id=502)),
         ) as send_mock:
             await self.bridge._enqueue_prompt(42, "wait for compact")
@@ -724,7 +724,7 @@ class DeliverFinalMessageTest(unittest.IsolatedAsyncioTestCase):
         )
         with (
             mock.patch(
-                "bridge.send_message_safe",
+                "agy_bridge.core.app.send_message_safe",
                 new=mock.AsyncMock(return_value=SimpleNamespace(message_id=813)),
             ) as send_mock,
             mock.patch.object(
@@ -890,8 +890,8 @@ class DeliverFinalMessageTest(unittest.IsolatedAsyncioTestCase):
                 "get_usage",
                 new=mock.AsyncMock(return_value=healthy_usage),
             ),
-            mock.patch("bridge_commands.send_message_safe", side_effect=_fake_send) as send_mock,
-            mock.patch("bridge_commands.edit_message_safe", side_effect=_fake_edit) as edit_mock,
+            mock.patch("agy_bridge.telegram.commands.send_message_safe", side_effect=_fake_send) as send_mock,
+            mock.patch("agy_bridge.telegram.commands.edit_message_safe", side_effect=_fake_edit) as edit_mock,
         ):
             await self.bridge._cmd_usage(42)
 
@@ -918,11 +918,11 @@ class DeliverFinalMessageTest(unittest.IsolatedAsyncioTestCase):
                 new=mock.AsyncMock(side_effect=RuntimeError("boom")),
             ),
             mock.patch(
-                "bridge_commands.send_message_safe",
+                "agy_bridge.telegram.commands.send_message_safe",
                 new=mock.AsyncMock(return_value=SimpleNamespace(message_id=502)),
             ),
             mock.patch(
-                "bridge_commands.edit_message_safe",
+                "agy_bridge.telegram.commands.edit_message_safe",
                 new=mock.AsyncMock(return_value=SimpleNamespace(message_id=502)),
             ) as err_edit_mock,
         ):
@@ -947,11 +947,11 @@ class DeliverFinalMessageTest(unittest.IsolatedAsyncioTestCase):
                 new=mock.AsyncMock(return_value=healthy_usage),
             ),
             mock.patch(
-                "bridge_commands.send_message_safe",
+                "agy_bridge.telegram.commands.send_message_safe",
                 new=mock.AsyncMock(return_value=SimpleNamespace(message_id=503)),
             ),
             mock.patch(
-                "bridge_commands.edit_message_safe",
+                "agy_bridge.telegram.commands.edit_message_safe",
                 new=mock.AsyncMock(side_effect=RuntimeError("deleted")),
             ),
             mock.patch.object(self.bridge, "_send_html", new=mock.AsyncMock()) as fb_html,
@@ -969,11 +969,11 @@ class DeliverFinalMessageTest(unittest.IsolatedAsyncioTestCase):
                 new=mock.AsyncMock(side_effect=RuntimeError("boom2")),
             ),
             mock.patch(
-                "bridge_commands.send_message_safe",
+                "agy_bridge.telegram.commands.send_message_safe",
                 new=mock.AsyncMock(return_value=SimpleNamespace(message_id=504)),
             ),
             mock.patch(
-                "bridge_commands.edit_message_safe",
+                "agy_bridge.telegram.commands.edit_message_safe",
                 new=mock.AsyncMock(side_effect=RuntimeError("deleted")),
             ),
             mock.patch.object(self.bridge, "_send_html", new=mock.AsyncMock()) as fb_html2,
@@ -991,10 +991,10 @@ class DeliverFinalMessageTest(unittest.IsolatedAsyncioTestCase):
                 new=mock.AsyncMock(return_value=healthy_usage),
             ),
             mock.patch(
-                "bridge_commands.send_message_safe",
+                "agy_bridge.telegram.commands.send_message_safe",
                 new=mock.AsyncMock(side_effect=RuntimeError("net err")),
             ),
-            mock.patch("bridge_commands.edit_message_safe", new=mock.AsyncMock()) as ph_fail_edit,
+            mock.patch("agy_bridge.telegram.commands.edit_message_safe", new=mock.AsyncMock()) as ph_fail_edit,
             mock.patch.object(self.bridge, "_send_html", new=mock.AsyncMock()) as ph_fail_html,
         ):
             await self.bridge._cmd_usage(42)
@@ -1010,11 +1010,11 @@ class DeliverFinalMessageTest(unittest.IsolatedAsyncioTestCase):
                 new=mock.AsyncMock(side_effect=asyncio.TimeoutError()),
             ),
             mock.patch(
-                "bridge_commands.send_message_safe",
+                "agy_bridge.telegram.commands.send_message_safe",
                 new=mock.AsyncMock(return_value=SimpleNamespace(message_id=505)),
             ),
             mock.patch(
-                "bridge_commands.edit_message_safe",
+                "agy_bridge.telegram.commands.edit_message_safe",
                 new=mock.AsyncMock(return_value=SimpleNamespace(message_id=505)),
             ) as bare_err_edit_mock,
         ):
@@ -1034,11 +1034,11 @@ class DeliverFinalMessageTest(unittest.IsolatedAsyncioTestCase):
                 ),
             ),
             mock.patch(
-                "bridge_commands.send_message_safe",
+                "agy_bridge.telegram.commands.send_message_safe",
                 new=mock.AsyncMock(return_value=SimpleNamespace(message_id=506)),
             ),
             mock.patch(
-                "bridge_commands.edit_message_safe",
+                "agy_bridge.telegram.commands.edit_message_safe",
                 new=mock.AsyncMock(return_value=SimpleNamespace(message_id=506)),
             ) as desc_err_edit_mock,
         ):
@@ -1070,11 +1070,11 @@ class DeliverFinalMessageTest(unittest.IsolatedAsyncioTestCase):
                 new=mock.AsyncMock(),
             ) as parsed_mock,
             mock.patch(
-                "bridge_commands.send_message_safe",
+                "agy_bridge.telegram.commands.send_message_safe",
                 new=mock.AsyncMock(return_value=SimpleNamespace(message_id=601)),
             ) as send_mock,
             mock.patch(
-                "bridge_commands.edit_message_safe",
+                "agy_bridge.telegram.commands.edit_message_safe",
                 new=mock.AsyncMock(return_value=SimpleNamespace(message_id=601)),
             ) as edit_mock,
         ):
@@ -1103,11 +1103,11 @@ class DeliverFinalMessageTest(unittest.IsolatedAsyncioTestCase):
                 new=mock.AsyncMock(return_value="plain <raw> output"),
             ),
             mock.patch(
-                "bridge_commands.send_message_safe",
+                "agy_bridge.telegram.commands.send_message_safe",
                 new=mock.AsyncMock(return_value=SimpleNamespace(message_id=602)),
             ),
             mock.patch(
-                "bridge_commands.edit_message_safe",
+                "agy_bridge.telegram.commands.edit_message_safe",
                 new=mock.AsyncMock(return_value=SimpleNamespace(message_id=602)),
             ) as plain_edit_mock,
         ):
@@ -1127,11 +1127,11 @@ class DeliverFinalMessageTest(unittest.IsolatedAsyncioTestCase):
                 new=mock.AsyncMock(return_value=huge_raw),
             ),
             mock.patch(
-                "bridge_commands.send_message_safe",
+                "agy_bridge.telegram.commands.send_message_safe",
                 new=mock.AsyncMock(return_value=SimpleNamespace(message_id=603)),
             ),
             mock.patch(
-                "bridge_commands.edit_message_safe",
+                "agy_bridge.telegram.commands.edit_message_safe",
                 new=mock.AsyncMock(return_value=SimpleNamespace(message_id=603)),
             ) as long_edit_mock,
             mock.patch.object(self.bridge, "_send_html", new=mock.AsyncMock()) as extra_html_mock,
@@ -1601,7 +1601,7 @@ class DeliverFinalMessageTest(unittest.IsolatedAsyncioTestCase):
     async def test_notify_if_host_rebooted_lifecycle(self) -> None:
         # 1. First run: seeds last_boot_id without alerting
         with (
-            mock.patch("bridge.read_boot_id", return_value="boot-1111-aaaa"),
+            mock.patch("agy_bridge.core.app.read_boot_id", return_value="boot-1111-aaaa"),
             mock.patch.object(self.bridge, "_send_html", new=mock.AsyncMock()) as send_mock,
         ):
             self.assertFalse(await self.bridge._notify_if_host_rebooted())
@@ -1610,7 +1610,7 @@ class DeliverFinalMessageTest(unittest.IsolatedAsyncioTestCase):
 
         # 2. Same boot_id (service restart only): no alert
         with (
-            mock.patch("bridge.read_boot_id", return_value="boot-1111-aaaa"),
+            mock.patch("agy_bridge.core.app.read_boot_id", return_value="boot-1111-aaaa"),
             mock.patch.object(self.bridge, "_send_html", new=mock.AsyncMock()) as send_mock,
         ):
             self.assertFalse(await self.bridge._notify_if_host_rebooted())
@@ -1618,10 +1618,10 @@ class DeliverFinalMessageTest(unittest.IsolatedAsyncioTestCase):
 
         # 3. Boot ID changed: sends alert to General with decoded watchdog bootstatus
         with (
-            mock.patch("bridge.read_boot_id", return_value="boot-2222-bbbb"),
-            mock.patch("bridge.read_watchdog_bootstatus", return_value=0x20),
-            mock.patch("bridge.read_uptime_str", return_value="1m"),
-            mock.patch("bridge.socket.gethostname", return_value="gummy"),
+            mock.patch("agy_bridge.core.app.read_boot_id", return_value="boot-2222-bbbb"),
+            mock.patch("agy_bridge.core.app.read_watchdog_bootstatus", return_value=0x20),
+            mock.patch("agy_bridge.core.app.read_uptime_str", return_value="1m"),
+            mock.patch("agy_bridge.core.app.socket.gethostname", return_value="gummy"),
             mock.patch.object(self.bridge, "_send_html", new=mock.AsyncMock()) as send_mock,
         ):
             self.assertTrue(await self.bridge._notify_if_host_rebooted())
@@ -1634,7 +1634,7 @@ class DeliverFinalMessageTest(unittest.IsolatedAsyncioTestCase):
 
         # 4. Boot ID changed with handled_reboot=True (/reboot): updates meta without duplicating
         with (
-            mock.patch("bridge.read_boot_id", return_value="boot-3333-cccc"),
+            mock.patch("agy_bridge.core.app.read_boot_id", return_value="boot-3333-cccc"),
             mock.patch.object(self.bridge, "_send_html", new=mock.AsyncMock()) as send_mock,
         ):
             self.assertFalse(await self.bridge._notify_if_host_rebooted(handled_reboot=True))
@@ -1643,8 +1643,8 @@ class DeliverFinalMessageTest(unittest.IsolatedAsyncioTestCase):
 
         # 5. TelegramError preserves previous last_boot_id for retry
         with (
-            mock.patch("bridge.read_boot_id", return_value="boot-4444-dddd"),
-            mock.patch("bridge.read_watchdog_bootstatus", return_value=0),
+            mock.patch("agy_bridge.core.app.read_boot_id", return_value="boot-4444-dddd"),
+            mock.patch("agy_bridge.core.app.read_watchdog_bootstatus", return_value=0),
             mock.patch.object(
                 self.bridge, "_send_html", new=mock.AsyncMock(side_effect=TelegramError("down"))
             ),
@@ -1667,8 +1667,8 @@ class DeliverFinalMessageTest(unittest.IsolatedAsyncioTestCase):
                 "run_turn",
                 new=mock.AsyncMock(side_effect=AcpError("Unknown model ID: gemini-4-neon-high")),
             ),
-            mock.patch("bridge.send_message_safe", new=mock.AsyncMock(side_effect=fake_send)),
-            mock.patch("status_updater.send_message_safe", new=mock.AsyncMock(side_effect=fake_send)),
+            mock.patch("agy_bridge.core.app.send_message_safe", new=mock.AsyncMock(side_effect=fake_send)),
+            mock.patch("agy_bridge.telegram.status_card.send_message_safe", new=mock.AsyncMock(side_effect=fake_send)),
             mock.patch.object(
                 type(self.bridge.app.bot),
                 "delete_message",
@@ -1712,7 +1712,7 @@ class DeliverFinalMessageTest(unittest.IsolatedAsyncioTestCase):
             ) as upd_mock,
             mock.patch.object(self.bridge, "_send_html", new=mock.AsyncMock()),
             mock.patch.object(self.bridge, "_send_plain", new=mock.AsyncMock()) as send_plain,
-            mock.patch("bridge_commands.asyncio.create_subprocess_exec", new=mock.AsyncMock(return_value=fake_proc)),
+            mock.patch("agy_bridge.telegram.commands.asyncio.create_subprocess_exec", new=mock.AsyncMock(return_value=fake_proc)),
         ):
             await self.bridge._cmd_restart(42)
 
@@ -1741,7 +1741,7 @@ class DeliverFinalMessageTest(unittest.IsolatedAsyncioTestCase):
             ),
             mock.patch.object(self.bridge, "_send_html", new=mock.AsyncMock()),
             mock.patch.object(self.bridge, "_send_plain", new=mock.AsyncMock()) as send_plain2,
-            mock.patch("bridge_commands.asyncio.create_subprocess_exec", new=mock.AsyncMock(return_value=fake_proc)) as sub_mock,
+            mock.patch("agy_bridge.telegram.commands.asyncio.create_subprocess_exec", new=mock.AsyncMock(return_value=fake_proc)) as sub_mock,
         ):
             await self.bridge._cmd_restart(42)
             sub_mock.assert_awaited_once()
@@ -1786,7 +1786,7 @@ class DeliverFinalMessageTest(unittest.IsolatedAsyncioTestCase):
         )
 
     async def test_cmd_status_includes_bridge_agy_acp_update_and_quota_hold(self) -> None:
-        from formatters import AcpStatusInfo
+        from agy_bridge.telegram.formatters import AcpStatusInfo
 
         self.bridge.config.agy_update_check_interval = 14400.0
         self.bridge._bridge_rev = "1ae27f5"
@@ -1899,9 +1899,9 @@ class CollectDiskUsageTest(unittest.TestCase):
             return usages[mp]
 
         with (
-            mock.patch("bridge_commands.psutil.disk_partitions", return_value=partitions),
-            mock.patch("bridge_commands.psutil.disk_usage", side_effect=fake_disk_usage),
-            mock.patch("bridge_commands._stat_dev", return_value=None),
+            mock.patch("agy_bridge.telegram.commands.psutil.disk_partitions", return_value=partitions),
+            mock.patch("agy_bridge.telegram.commands.psutil.disk_usage", side_effect=fake_disk_usage),
+            mock.patch("agy_bridge.telegram.commands._stat_dev", return_value=None),
         ):
             disks = collect_disk_usage()
 
@@ -1916,8 +1916,8 @@ class CollectDiskUsageTest(unittest.TestCase):
             usage = SimpleNamespace(used=2 * 1024**3, total=20 * 1024**3, free=18 * 1024**3, percent=10.0)
 
             with (
-                mock.patch("bridge_commands.psutil.disk_partitions", return_value=[]),
-                mock.patch("bridge_commands.psutil.disk_usage", return_value=usage),
+                mock.patch("agy_bridge.telegram.commands.psutil.disk_partitions", return_value=[]),
+                mock.patch("agy_bridge.telegram.commands.psutil.disk_usage", return_value=usage),
             ):
                 disks = collect_disk_usage(fallback_paths=(ws, ws.parent))
 

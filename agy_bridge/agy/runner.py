@@ -18,8 +18,8 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
-from formatters import AcpStatusInfo
-from trace_log import TraceLogger, preview_text
+from agy_bridge.core.trace import TraceLogger, preview_text
+from agy_bridge.telegram.formatters import AcpStatusInfo
 
 LOGGER = logging.getLogger("agy-bridge.runner")
 
@@ -838,7 +838,7 @@ class AgyRunner:
         self.last_update_result: AgyUpdateResult | None = None
         self._acp: Any = None
         if use_acp:
-            from acp_client import AcpClient
+            from agy_bridge.agy.acp import AcpClient
 
             self._acp = AcpClient(
                 agy_bin=self.agy_bin,

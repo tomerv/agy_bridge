@@ -12,8 +12,8 @@ from pathlib import Path
 BRIDGE_DIR = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(BRIDGE_DIR))
 
-from config import BridgeConfig  # noqa: E402
-from formatters import (  # noqa: E402
+from agy_bridge.core.config import BridgeConfig  # noqa: E402
+from agy_bridge.telegram.formatters import (  # noqa: E402
     AcpStatusInfo,
     DiskUsage,
     describe_watchdog_bootstatus,

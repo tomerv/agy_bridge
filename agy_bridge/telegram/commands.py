@@ -17,7 +17,8 @@ import psutil
 from telegram import BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import ContextTypes
 
-from formatters import (
+from agy_bridge.core.topic_state import QueueItem, _html_to_preview
+from agy_bridge.telegram.formatters import (
     DiskUsage,
     format_duration_str,
     format_size,
@@ -26,8 +27,7 @@ from formatters import (
     read_uptime_str,
     resolve_model_label,
 )
-from questions import format_question_html, question_markup
-from tg_helpers import (
+from agy_bridge.telegram.helpers import (
     edit_message_safe,
     extract_message_metadata,
     format_exception_text,
@@ -37,7 +37,7 @@ from tg_helpers import (
     send_message_safe,
     split_text,
 )
-from topic_state import QueueItem, _html_to_preview
+from agy_bridge.telegram.questions import format_question_html, question_markup
 
 LOGGER = logging.getLogger("agy-bridge")
 

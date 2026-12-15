@@ -19,7 +19,7 @@ from _test_logging import configure_test_logging  # noqa: E402
 
 configure_test_logging()
 
-from config import (  # noqa: E402
+from agy_bridge.core.config import (  # noqa: E402
     DEFAULT_DB_PATH,
     DEFAULT_ENV_PATH,
     EX_CONFIG,

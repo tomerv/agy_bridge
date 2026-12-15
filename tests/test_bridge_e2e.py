@@ -24,10 +24,10 @@ if not (BIN_DIR / "agy-tg").exists():
     BIN_DIR = Path("/home/agy/.local/bin")
 sys.path.insert(0, str(BRIDGE_DIR))
 
-from bridge import AgyBridge  # noqa: E402
-from config import DEFAULT_MODELS_CONFIG, BridgeConfig  # noqa: E402
-from store import SessionStore  # noqa: E402
-from tg_helpers import clear_retry_cooldown  # noqa: E402
+from agy_bridge.core.app import AgyBridge  # noqa: E402
+from agy_bridge.core.config import DEFAULT_MODELS_CONFIG, BridgeConfig  # noqa: E402
+from agy_bridge.core.store import SessionStore  # noqa: E402
+from agy_bridge.telegram.helpers import clear_retry_cooldown  # noqa: E402
 
 
 class MockTelegramServer:

@@ -13,7 +13,7 @@ from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
 
-from agy_runner import (
+from agy_bridge.agy.runner import (
     STREAM_BUFFER_LIMIT,
     AgyTurnResult,
     TurnProgressTracker,
@@ -21,11 +21,11 @@ from agy_runner import (
     _format_timeout_seconds,
     binary_fingerprint as _binary_fingerprint,
 )
-from formatters import (
+from agy_bridge.core.trace import TraceLogger, preview_text
+from agy_bridge.telegram.formatters import (
     AcpStatusInfo,
     extract_inline_runtime_error,
 )
-from trace_log import TraceLogger, preview_text
 
 LOGGER = logging.getLogger("agy-bridge.acp")
 

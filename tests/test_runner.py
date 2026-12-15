@@ -18,7 +18,7 @@ from _test_logging import configure_test_logging  # noqa: E402
 
 configure_test_logging()
 
-from agy_runner import (  # noqa: E402
+from agy_bridge.agy.runner import (  # noqa: E402
     AgyRunner,
     TurnProgressTracker,
     _build_child_env,
