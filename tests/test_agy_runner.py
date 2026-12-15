@@ -735,21 +735,9 @@ sys.exit(1)
                 self.assertFalse(res_fail.updated)
                 self.assertIn("network down", res_fail.error or "")
 
-                # 5. Stale-model update callback respects cooldown
-                mode_file.write_text("noop", encoding="utf-8")
-                with mock.patch.object(
-                    runner,
-                    "update_agy",
-                    new=mock.AsyncMock(
-                        return_value=mock.MagicMock(updated=True)
-                    ),
-                ) as upd_mock:
-                    self.assertTrue(await runner._try_update_on_stale_model())
-                    self.assertFalse(await runner._try_update_on_stale_model())
-                    self.assertEqual(upd_mock.await_count, 1)
-
-                # 6. update_agy records last_update_at / last_update_result and get_cached_agy_version
+                # 5. update_agy records last_update_at / last_update_result and get_cached_agy_version
                 # caches by binary fingerprint until the binary changes on disk.
+                mode_file.write_text("noop", encoding="utf-8")
                 runner2 = AgyRunner(agy_bin=str(fake_agy), use_acp=False)
                 self.assertFalse(runner2.get_acp_status().enabled)
                 res_rec = await runner2.update_agy(reason="telemetry", recycle_acp=False)

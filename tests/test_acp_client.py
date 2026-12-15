@@ -46,9 +46,6 @@ def send(obj):
         print(json.dumps(obj), flush=True)
 
 if not args or args[0] != "acp":
-    if args[:1] == ["models"]:
-        print("gemini-4-neon-high Gemini 4 Neon (High)")
-        sys.exit(0)
     # CLI `-p` fallback mode for hybrid routing test.
     prompt = ""
     conv_id = None
@@ -79,13 +76,6 @@ if not args or args[0] != "acp":
     sys.exit(0)
 
 log_path = Path(os.environ["ACP_TEST_LOG"])
-mode_file = log_path.with_name("stale_mode.txt")
-
-def consume_mode(expected):
-    if mode_file.exists() and mode_file.read_text(encoding="utf-8").strip() == expected:
-        mode_file.write_text("ok", encoding="utf-8")
-        return True
-    return False
 
 def log_event(rec):
     rec["pid"] = os.getpid()
@@ -124,24 +114,12 @@ def handle_prompt(req_id, params):
         send({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "end_turn", "usage": {"totalTokens": 42}}})
         return
 
-    if consume_mode("prompt_once"):
+    if prompt == "INLINE_ERR":
         send({"jsonrpc": "2.0", "method": "session/update", "params": {
             "sessionId": sid,
             "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "⚠ failed to construct executor: unknown model key MODEL_PLACEHOLDER_M537: model not found"}}
         }})
         send({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "end_turn", "usage": {"totalTokens": 1}}})
-        return
-
-    if consume_mode("after_tool"):
-        send({"jsonrpc": "2.0", "method": "session/update", "params": {
-            "sessionId": sid,
-            "update": {"sessionUpdate": "tool_call", "toolCallId": "tc-side-1", "name": "run_command", "status": "completed", "args": {"CommandLine": "echo hi"}}
-        }})
-        send({"jsonrpc": "2.0", "method": "session/update", "params": {
-            "sessionId": sid,
-            "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "⚠ agent executor error: generating and executing: unknown model key MODEL_PLACEHOLDER_M537: model not found"}}
-        }})
-        send({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "end_turn", "usage": {"totalTokens": 99}}})
         return
 
     if prompt.startswith("BARRIER:"):
@@ -269,9 +247,6 @@ for raw in sys.stdin:
         sid = params["sessionId"]
         mid = params["modelId"]
         log_event({"method": "session/set_model", "sessionId": sid, "modelId": mid})
-        if consume_mode("setmodel_once"):
-            send({"jsonrpc": "2.0", "id": req_id, "error": {"code": -32602, "message": f"Unknown model ID: {mid}"}})
-            continue
         if sid in sessions:
             sessions[sid]["model"] = mid
         send({"jsonrpc": "2.0", "id": req_id, "result": {}})
@@ -762,117 +737,13 @@ class AcpClientTest(unittest.IsolatedAsyncioTestCase):
             await client.stop()
             trace.close()
 
-        # Standalone CLI call (`agy models`) also recycles an idle updated ACP process.
-        runner = AgyRunner(agy_bin=str(self.fake_bin), sock_path=self.sock_path, use_acp=True)
-        try:
-            await runner.run_turn("warm", self.ws1, 1)
-            assert runner._acp is not None and runner._acp.is_running
-            tmp_bin4 = self.root / "fake-agy.v4"
-            tmp_bin4.write_text(_FAKE_ACP_BIN + "\n# v4\n", encoding="utf-8")
-            tmp_bin4.chmod(0o755)
-            tmp_bin4.replace(self.fake_bin)
-            models = await runner.list_models()
-            self.assertEqual(models, [("gemini-4-neon-high", "Gemini 4 Neon (High)")])
-            self.assertFalse(runner._acp.is_running)
-        finally:
-            await runner.stop()
-
-    async def test_acp_stale_model_recovery_setup_prompt_and_after_tool(self) -> None:
+    async def test_acp_promotes_inline_runtime_error_banner_to_error(self) -> None:
         client = AcpClient(agy_bin=str(self.fake_bin), sock_path=self.sock_path)
-        mode_file = self.log_path.with_name("stale_mode.txt")
         try:
-            # 1. session/set_model Unknown model ID recycles and succeeds on retry.
-            await client.ensure_started()
-            assert client._proc is not None
-            pid1 = client._proc.pid
-            mode_file.write_text("setmodel_once", encoding="utf-8")
-            r1 = await client.run_turn(
-                "hello",
-                self.ws1,
-                1,
-                model_spec={"model": "gemini-4-neon-high"},
-            )
-            self.assertEqual(r1.status, "SUCCESS")
-            self.assertIn(":hello", r1.final_text)
-            assert client._proc is not None
-            pid2 = client._proc.pid
-            self.assertNotEqual(pid2, pid1)
-
-            # 2. Pre-tool inline stale-model error recycles, notifies progress, and succeeds on retry.
-            progress_seen: list[str] = []
-
-            async def _on_prog(txt: str) -> None:
-                progress_seen.append(txt)
-
-            mode_file.write_text("prompt_once", encoding="utf-8")
-            r2 = await client.run_turn("hello2", self.ws1, 1, on_progress=_on_prog)
-            self.assertEqual(r2.status, "SUCCESS")
-            self.assertIn(":hello2", r2.final_text)
-            self.assertTrue(any("Restarting agy service and retrying" in p for p in progress_seen))
-            assert client._proc is not None
-            pid3 = client._proc.pid
-            self.assertNotEqual(pid3, pid2)
-
-            # 3. Stale-model error AFTER a tool ran does not retry tools, returns ERROR, and recycles idle process.
-            before_prompts = sum(1 for e in self._events() if e.get("method") == "session/prompt")
-            mode_file.write_text("after_tool", encoding="utf-8")
-            r3 = await client.run_turn("with_tool", self.ws1, 1)
-            after_prompts = sum(1 for e in self._events() if e.get("method") == "session/prompt")
-            self.assertEqual(r3.status, "ERROR")
-            self.assertEqual(r3.final_text, "")
-            self.assertIn("MODEL_PLACEHOLDER_M537", r3.error or "")
-            self.assertEqual(after_prompts - before_prompts, 1)
-            self.assertFalse(client.is_running)
-
-            r4 = await client.run_turn("clean_next", self.ws1, 1)
-            self.assertEqual(r4.status, "SUCCESS")
-            assert client._proc is not None
-            self.assertNotEqual(client._proc.pid, pid3)
-        finally:
-            await client.stop()
-
-    async def test_acp_stale_model_runs_update_callback_and_recycles_without_deadlock(self) -> None:
-        callback_calls = 0
-        progress_seen: list[str] = []
-
-        async def _on_prog(txt: str) -> None:
-            progress_seen.append(txt)
-
-        client: AcpClient | None = None
-
-        async def _on_stale_update() -> bool:
-            nonlocal callback_calls
-            callback_calls += 1
-            assert client is not None
-            # Binary has not updated yet; calling recycle_if_stale inside the callback
-            # proves _init_lock is released while awaiting the update hook.
-            recycled_now = await client.recycle_if_stale(reason="inside_callback")
-            self.assertFalse(recycled_now)
-            tmp_bin = self.root / "fake-agy.updated"
-            tmp_bin.write_text(_FAKE_ACP_BIN + "\n# updated\n", encoding="utf-8")
-            tmp_bin.chmod(0o755)
-            tmp_bin.replace(self.fake_bin)
-            return True
-
-        client = AcpClient(
-            agy_bin=str(self.fake_bin),
-            sock_path=self.sock_path,
-            on_stale_model_update=_on_stale_update,
-        )
-        mode_file = self.log_path.with_name("stale_mode.txt")
-        try:
-            await client.ensure_started()
-            assert client._proc is not None
-            pid1 = client._proc.pid
-            mode_file.write_text("prompt_once", encoding="utf-8")
-            res = await client.run_turn("recover_me", self.ws1, 1, on_progress=_on_prog)
-            self.assertEqual(res.status, "SUCCESS")
-            self.assertIn(":recover_me", res.final_text)
-            self.assertEqual(callback_calls, 1)
-            assert client._proc is not None
-            self.assertNotEqual(client._proc.pid, pid1)
-            self.assertTrue(any("Checking for agy updates" in p for p in progress_seen))
-            self.assertTrue(any("Restarting agy service and retrying" in p for p in progress_seen))
+            res = await client.run_turn("INLINE_ERR", self.ws1, 1)
+            self.assertEqual(res.status, "ERROR")
+            self.assertEqual(res.final_text, "")
+            self.assertIn("MODEL_PLACEHOLDER_M537", res.error or "")
         finally:
             await client.stop()
 

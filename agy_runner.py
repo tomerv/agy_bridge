@@ -833,8 +833,6 @@ class AgyRunner:
         self._trace = trace
         self._settings_cache: tuple[int, dict[str, Any] | None] | None = None
         self._update_lock = asyncio.Lock()
-        self._last_stale_update_at: float = 0.0
-        self._stale_update_cooldown_seconds: float = 300.0
         self._version_cache: tuple[tuple[int, int, int, int], str] | None = None
         self.last_update_at: float | None = None
         self.last_update_result: AgyUpdateResult | None = None
@@ -848,7 +846,6 @@ class AgyRunner:
                 sock_path=self.sock_path,
                 idle_timeout=acp_idle_timeout,
                 trace=self._trace,
-                on_stale_model_update=self._try_update_on_stale_model,
             )
 
     def _trace_event(
@@ -896,12 +893,6 @@ class AgyRunner:
     async def stop(self) -> None:
         if self._acp is not None:
             await self._acp.stop()
-
-    async def _recycle_acp_if_binary_updated(
-        self, reason: str = "binary_updated_after_cli"
-    ) -> None:
-        if self._acp is not None:
-            await self._acp.recycle_if_stale(reason=reason)
 
     def get_acp_status(self) -> AcpStatusInfo:
         """Return current shared `agy acp` process status (or disabled if CLI mode)."""
@@ -1045,24 +1036,10 @@ class AgyRunner:
                 )
                 return res
             finally:
-                if recycle_acp:
-                    await self._recycle_acp_if_binary_updated(f"binary_updated_after_{reason}")
-
-    async def _try_update_on_stale_model(self) -> bool:
-        """Run a cooldown-limited `agy update` before recycling ACP on a stale-model error."""
-        now = time.monotonic()
-        if (
-            self._last_stale_update_at > 0
-            and (now - self._last_stale_update_at) < self._stale_update_cooldown_seconds
-        ):
-            return False
-        self._last_stale_update_at = now
-        res = await self.update_agy(
-            timeout=90.0,
-            reason="stale_model_recovery",
-            recycle_acp=False,
-        )
-        return bool(res.updated)
+                if recycle_acp and self._acp is not None:
+                    await self._acp.recycle_if_stale(
+                        reason=f"binary_updated_after_{reason}"
+                    )
 
     async def run_turn(
         self,
@@ -1096,22 +1073,19 @@ class AgyRunner:
         if self._acp is not None and conversation_id:
             await self._acp.close_session(conversation_id)
 
-        try:
-            return await self._run_cli_turn(
-                prompt=prompt,
-                workspace_dir=workspace_dir,
-                thread_id=thread_id,
-                conversation_id=conversation_id,
-                model_spec=model_spec,
-                on_start=on_start,
-                on_conversation_id=on_conversation_id,
-                on_progress=on_progress,
-                on_mid_turn_text=on_mid_turn_text,
-                mid_turn_text_idle_seconds=mid_turn_text_idle_seconds,
-                thinking_status=thinking_status,
-            )
-        finally:
-            await self._recycle_acp_if_binary_updated("binary_updated_after_cli")
+        return await self._run_cli_turn(
+            prompt=prompt,
+            workspace_dir=workspace_dir,
+            thread_id=thread_id,
+            conversation_id=conversation_id,
+            model_spec=model_spec,
+            on_start=on_start,
+            on_conversation_id=on_conversation_id,
+            on_progress=on_progress,
+            on_mid_turn_text=on_mid_turn_text,
+            mid_turn_text_idle_seconds=mid_turn_text_idle_seconds,
+            thinking_status=thinking_status,
+        )
 
     async def _run_cli_turn(
         self,
@@ -1421,22 +1395,19 @@ class AgyRunner:
     async def get_usage(self, cwd: Path | None = None, *, timeout: float = 30.0) -> dict[str, Any]:
         """Execute `agy -p /usage --output-format stream-json` and parse group quotas."""
         env = _build_child_env()
-        try:
-            proc = await asyncio.create_subprocess_exec(
-                self.agy_bin,
-                "-p",
-                "/usage",
-                "--output-format",
-                "stream-json",
-                cwd=str(cwd) if cwd else None,
-                env=env,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-                limit=STREAM_BUFFER_LIMIT,
-            )
-            stdout_b, stderr_b = await _communicate_with_timeout(proc, timeout, "agy /usage")
-        finally:
-            await self._recycle_acp_if_binary_updated("binary_updated_after_usage")
+        proc = await asyncio.create_subprocess_exec(
+            self.agy_bin,
+            "-p",
+            "/usage",
+            "--output-format",
+            "stream-json",
+            cwd=str(cwd) if cwd else None,
+            env=env,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            limit=STREAM_BUFFER_LIMIT,
+        )
+        stdout_b, stderr_b = await _communicate_with_timeout(proc, timeout, "agy /usage")
         stdout_txt = stdout_b.decode("utf-8", errors="replace")
         stderr_txt = stderr_b.decode("utf-8", errors="replace").strip()
 
@@ -1535,22 +1506,19 @@ class AgyRunner:
     async def get_usage_raw(self, cwd: Path | None = None, *, timeout: float = 30.0) -> str:
         """Execute `agy -p /usage --output-format json` and return raw output without parsing."""
         env = _build_child_env()
-        try:
-            proc = await asyncio.create_subprocess_exec(
-                self.agy_bin,
-                "-p",
-                "/usage",
-                "--output-format",
-                "json",
-                cwd=str(cwd) if cwd else None,
-                env=env,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-                limit=STREAM_BUFFER_LIMIT,
-            )
-            stdout_b, stderr_b = await _communicate_with_timeout(proc, timeout, "agy /usage")
-        finally:
-            await self._recycle_acp_if_binary_updated("binary_updated_after_usage_raw")
+        proc = await asyncio.create_subprocess_exec(
+            self.agy_bin,
+            "-p",
+            "/usage",
+            "--output-format",
+            "json",
+            cwd=str(cwd) if cwd else None,
+            env=env,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            limit=STREAM_BUFFER_LIMIT,
+        )
+        stdout_b, stderr_b = await _communicate_with_timeout(proc, timeout, "agy /usage")
         stdout_txt = stdout_b.decode("utf-8", errors="replace").strip()
         stderr_txt = stderr_b.decode("utf-8", errors="replace").strip()
         if stdout_txt:
@@ -1568,17 +1536,14 @@ class AgyRunner:
     async def list_models(self, *, timeout: float = 30.0) -> list[tuple[str, str]]:
         """Run `agy models` and return [(slug, display_label), ...]."""
         env = _build_child_env()
-        try:
-            proc = await asyncio.create_subprocess_exec(
-                self.agy_bin,
-                "models",
-                env=env,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-            )
-            stdout_b, _ = await _communicate_with_timeout(proc, timeout, "agy models")
-        finally:
-            await self._recycle_acp_if_binary_updated("binary_updated_after_models")
+        proc = await asyncio.create_subprocess_exec(
+            self.agy_bin,
+            "models",
+            env=env,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        stdout_b, _ = await _communicate_with_timeout(proc, timeout, "agy models")
         raw = stdout_b.decode("utf-8", errors="replace")
         models: list[tuple[str, str]] = []
         for clean in _clean_cli_lines(raw):
