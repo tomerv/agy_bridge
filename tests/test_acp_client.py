@@ -831,6 +831,51 @@ class AcpClientTest(unittest.IsolatedAsyncioTestCase):
         finally:
             await client.stop()
 
+    async def test_acp_stale_model_runs_update_callback_and_recycles_without_deadlock(self) -> None:
+        callback_calls = 0
+        progress_seen: list[str] = []
+
+        async def _on_prog(txt: str) -> None:
+            progress_seen.append(txt)
+
+        client: AcpClient | None = None
+
+        async def _on_stale_update() -> bool:
+            nonlocal callback_calls
+            callback_calls += 1
+            assert client is not None
+            # Binary has not updated yet; calling recycle_if_stale inside the callback
+            # proves _init_lock is released while awaiting the update hook.
+            recycled_now = await client.recycle_if_stale(reason="inside_callback")
+            self.assertFalse(recycled_now)
+            tmp_bin = self.root / "fake-agy.updated"
+            tmp_bin.write_text(_FAKE_ACP_BIN + "\n# updated\n", encoding="utf-8")
+            tmp_bin.chmod(0o755)
+            tmp_bin.replace(self.fake_bin)
+            return True
+
+        client = AcpClient(
+            agy_bin=str(self.fake_bin),
+            sock_path=self.sock_path,
+            on_stale_model_update=_on_stale_update,
+        )
+        mode_file = self.log_path.with_name("stale_mode.txt")
+        try:
+            await client.ensure_started()
+            assert client._proc is not None
+            pid1 = client._proc.pid
+            mode_file.write_text("prompt_once", encoding="utf-8")
+            res = await client.run_turn("recover_me", self.ws1, 1, on_progress=_on_prog)
+            self.assertEqual(res.status, "SUCCESS")
+            self.assertIn(":recover_me", res.final_text)
+            self.assertEqual(callback_calls, 1)
+            assert client._proc is not None
+            self.assertNotEqual(client._proc.pid, pid1)
+            self.assertTrue(any("Checking for agy updates" in p for p in progress_seen))
+            self.assertTrue(any("Restarting agy service and retrying" in p for p in progress_seen))
+        finally:
+            await client.stop()
+
 
 if __name__ == "__main__":
     unittest.main()

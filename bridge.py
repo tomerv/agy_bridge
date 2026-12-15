@@ -111,6 +111,7 @@ class AgyBridge(
         self.topics: dict[int, TopicState] = {}
         self._batches: dict[tuple[str, Any], _PendingBatch] = {}
         self._quota_timers: dict[int, asyncio.Task[None]] = {}
+        self._update_check_task: asyncio.Task[None] | None = None
         self._quota_buffer_seconds: float = 15.0
         self._questions = QuestionStore()
         self._pending_topic_notes: dict[int, list[str]] = {}
@@ -583,11 +584,63 @@ class AgyBridge(
             ],
         )
         await self._resume_interrupted_work()
+        if self.config.agy_update_check_interval > 0:
+            self._update_check_task = asyncio.create_task(self._agy_update_check_loop())
         await self._stop_event.wait()
+
+    async def _agy_update_check_loop(self) -> None:
+        """Periodically run `agy update` and recycle idle `agy acp` when updated."""
+        interval = self.config.agy_update_check_interval
+        if interval <= 0:
+            return
+        while not self._stop_event.is_set():
+            try:
+                await asyncio.wait_for(self._stop_event.wait(), timeout=interval)
+                break
+            except asyncio.TimeoutError:
+                pass
+            except asyncio.CancelledError:
+                raise
+            if self._stop_event.is_set():
+                break
+            try:
+                res = await self.runner.update_agy(
+                    timeout=90.0, reason="periodic", recycle_acp=True
+                )
+                self._log_action(
+                    "agy_update_check",
+                    reason="periodic",
+                    ok=res.ok,
+                    updated=res.updated,
+                    before_version=res.before_version,
+                    after_version=res.after_version,
+                    error=res.error,
+                    level=(logging.INFO if res.ok else logging.WARNING),
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                err_text = format_exception_text(exc)
+                LOGGER.warning("Periodic agy update check failed: %s", err_text)
+                self._log_action(
+                    "agy_update_check",
+                    reason="periodic",
+                    ok=False,
+                    error=err_text,
+                    level=logging.WARNING,
+                )
 
     async def stop(self) -> None:
         self._stop_event.set()
         self._cancel_all_batches()
+        if self._update_check_task is not None:
+            if not self._update_check_task.done():
+                self._update_check_task.cancel()
+            try:
+                await self._update_check_task
+            except asyncio.CancelledError:
+                pass
+            self._update_check_task = None
         for t in list(self._quota_timers.values()):
             if not t.done():
                 t.cancel()
@@ -790,11 +843,25 @@ class AgyBridge(
             return None
         thread_id = self.workspaces.normalize_thread_id(info.get("thread_id"))
         kind = str(info.get("kind") or "restart")
-        msg = (
-            "✅ Reboot complete — bridge reconnected and ready."
-            if kind == "reboot"
-            else "✅ Bridge restarted and reconnected."
-        )
+        if kind == "reboot":
+            msg = "✅ Reboot complete — bridge reconnected and ready."
+        elif info.get("agy_updated"):
+            before_v = str(info.get("agy_before") or "").strip()
+            after_v = str(info.get("agy_after") or "").strip()
+            if before_v and after_v and before_v != after_v:
+                msg = f"✅ Bridge restarted and reconnected (updated agy {before_v} → {after_v})."
+            elif after_v:
+                msg = f"✅ Bridge restarted and reconnected (updated agy to {after_v})."
+            else:
+                msg = "✅ Bridge restarted and reconnected (updated agy)."
+        elif info.get("agy_update_error"):
+            err_raw = str(info.get("agy_update_error") or "").strip()
+            first_line = (
+                err_raw.splitlines()[0].strip()[:160] if err_raw else "unknown error"
+            )
+            msg = f"✅ Bridge restarted and reconnected (agy update check failed: {first_line})."
+        else:
+            msg = "✅ Bridge restarted and reconnected."
         try:
             await self._send_plain(thread_id, msg)
             self._log_action("startup_notice_sent", tid=thread_id, kind=kind)

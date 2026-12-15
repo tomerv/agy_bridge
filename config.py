@@ -150,6 +150,7 @@ class BridgeConfig:
     acp_idle_timeout: float = 0.0
     message_burst_delay: float = 0.2
     trace_log_path: Path | None = None
+    agy_update_check_interval: float = 0.0
 
     def preset_spec(self, preset_key: str) -> dict[str, Any]:
         """Build a normalized model_spec dictionary from a configured preset key."""
@@ -323,6 +324,15 @@ class BridgeConfig:
                 )
             ),
             trace_log_path=trace_log_path,
+            agy_update_check_interval=max(
+                0.0,
+                float(
+                    os.environ.get(
+                        "AGY_UPDATE_CHECK_INTERVAL",
+                        raw_cfg.get("agy_update_check_interval_seconds", 14400.0),
+                    )
+                ),
+            ),
         )
 
 

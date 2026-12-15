@@ -6,7 +6,6 @@ import asyncio
 import json
 import logging
 import os
-import shutil
 import signal
 import time
 from collections import deque
@@ -20,30 +19,12 @@ from agy_runner import (
     TurnProgressTracker,
     _build_child_env,
     _format_timeout_seconds,
+    binary_fingerprint as _binary_fingerprint,
 )
 from formatters import extract_inline_runtime_error, is_stale_model_error_text
 from trace_log import TraceLogger, preview_text
 
 LOGGER = logging.getLogger("agy-bridge.acp")
-
-
-def _binary_fingerprint(agy_bin: str) -> tuple[int, int, int, int] | None:
-    """Return (st_dev, st_ino, st_mtime_ns, st_size) for the resolved `agy` binary."""
-    raw = Path(agy_bin)
-    resolved: Path | None = None
-    if raw.is_absolute() or raw.exists():
-        resolved = raw
-    else:
-        found = shutil.which(agy_bin)
-        if found:
-            resolved = Path(found)
-    if resolved is None:
-        return None
-    try:
-        st = os.stat(resolved)
-    except OSError:
-        return None
-    return (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size)
 
 
 def _format_exc(exc: BaseException) -> str:
@@ -90,12 +71,14 @@ class AcpClient:
         sock_path: Path | None = None,
         idle_timeout: float = 0.0,
         trace: TraceLogger | None = None,
+        on_stale_model_update: Callable[[], Awaitable[bool]] | None = None,
     ) -> None:
         self.agy_bin = agy_bin
         self.extra_args = list(extra_args or [])
         self.sock_path = sock_path
         self.idle_timeout = max(0.0, float(idle_timeout))
         self._trace = trace
+        self._on_stale_model_update = on_stale_model_update
 
         self._proc: asyncio.subprocess.Process | None = None
         self._init_lock = asyncio.Lock()
@@ -166,6 +149,61 @@ class AcpClient:
             LOGGER.info("Recycling shared agy acp process (reason=%s, pid=%s)", reason, pid)
             self._trace_event("acp_recycle", reason=reason, pid=pid)
             await self.stop()
+            return True
+
+    async def _prepare_stale_model_recycle(
+        self,
+        *,
+        reason: str,
+        thread_id: int,
+        session_id: str | None,
+        error_msg: str,
+        proc_before: asyncio.subprocess.Process | None = None,
+        on_progress: Callable[[str], Awaitable[None]] | None = None,
+    ) -> bool:
+        """Optionally run `agy update` (unlocked) then stop idle-to-others `agy acp`."""
+        async with self._init_lock:
+            can_retry = self._active_turns == 1
+            already_updated = self.is_binary_updated()
+            if not can_retry:
+                self._recycle_when_idle = True
+                return False
+
+        if not already_updated and self._on_stale_model_update is not None:
+            if on_progress is not None:
+                await on_progress("⬆️ Checking for agy updates...")
+            try:
+                await self._on_stale_model_update()
+            except Exception as exc:
+                LOGGER.warning("agy update attempt before ACP recycle failed: %s", exc)
+
+        async with self._init_lock:
+            if self._active_turns != 1:
+                self._recycle_when_idle = True
+                return False
+            pid = self._proc.pid if self._proc is not None else None
+            self._recycle_when_idle = False
+            LOGGER.warning(
+                "Stale model error during ACP (%s: %s); recycling agy acp pid=%s",
+                reason,
+                error_msg,
+                pid,
+            )
+            self._trace_event(
+                "acp_recycle",
+                reason=reason,
+                tid=thread_id,
+                sid=session_id,
+                pid=pid,
+                error=error_msg,
+            )
+            should_stop = (
+                self.is_running
+                if proc_before is None
+                else (self._proc is proc_before and self.is_running)
+            )
+            if should_stop:
+                await self.stop()
             return True
 
     async def ensure_started(self) -> None:
@@ -653,32 +691,14 @@ class AcpClient:
                         if not is_stale_model_error_text(err_str):
                             raise
                         if stale_retry == 0:
-                            async with self._init_lock:
-                                if self._active_turns == 1:
-                                    pid = self._proc.pid if self._proc is not None else None
-                                    self._recycle_when_idle = False
-                                    LOGGER.warning(
-                                        "Stale model error during ACP session setup (%s); recycling agy acp pid=%s",
-                                        err_str,
-                                        pid,
-                                    )
-                                    self._trace_event(
-                                        "acp_recycle",
-                                        reason="stale_model_setup",
-                                        tid=thread_id,
-                                        sid=session_id or conversation_id,
-                                        pid=pid,
-                                        error=err_str,
-                                    )
-                                    if (
-                                        proc_before is not None
-                                        and self._proc is proc_before
-                                        and self.is_running
-                                    ):
-                                        await self.stop()
-                                    restarted_for_stale = True
-                                else:
-                                    self._recycle_when_idle = True
+                            restarted_for_stale = await self._prepare_stale_model_recycle(
+                                reason="stale_model_setup",
+                                thread_id=thread_id,
+                                session_id=session_id or conversation_id,
+                                error_msg=err_str,
+                                proc_before=proc_before,
+                                on_progress=on_progress,
+                            )
                             if restarted_for_stale:
                                 break
                         else:
@@ -992,29 +1012,13 @@ class AcpClient:
                         and not had_tool_activity
                         and tracker.delivered_mid_turn_count == 0
                     ):
-                        should_retry_stale = False
-                        async with self._init_lock:
-                            if self._active_turns == 1:
-                                pid = self._proc.pid if self._proc is not None else None
-                                self._recycle_when_idle = False
-                                LOGGER.warning(
-                                    "Stale model error during ACP prompt (%s); recycling agy acp pid=%s",
-                                    error_msg,
-                                    pid,
-                                )
-                                self._trace_event(
-                                    "acp_recycle",
-                                    reason="stale_model_prompt",
-                                    tid=thread_id,
-                                    sid=session_id,
-                                    pid=pid,
-                                    error=error_msg,
-                                )
-                                if self.is_running:
-                                    await self.stop()
-                                should_retry_stale = True
-                            else:
-                                self._recycle_when_idle = True
+                        should_retry_stale = await self._prepare_stale_model_recycle(
+                            reason="stale_model_prompt",
+                            thread_id=thread_id,
+                            session_id=session_id,
+                            error_msg=error_msg,
+                            on_progress=on_progress,
+                        )
                         if should_retry_stale:
                             if on_progress is not None:
                                 await on_progress("🔄 Restarting agy service and retrying...")

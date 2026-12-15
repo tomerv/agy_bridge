@@ -11,6 +11,7 @@
   "poll_timeout_seconds": 30,
   "use_acp": true,
   "acp_idle_timeout_seconds": 0,
+  "agy_update_check_interval_seconds": 14400,
   "log_level": "INFO",
   "models": {
     "low_quota_threshold_percent": 20,

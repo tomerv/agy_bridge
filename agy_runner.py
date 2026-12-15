@@ -8,6 +8,7 @@ import logging
 import os
 import re
 import shlex
+import shutil
 import signal
 import time
 from collections import deque
@@ -38,6 +39,48 @@ class AgyTurnResult:
     pending_questions: list[dict[str, Any]] | None = None
     dispatched: bool = True
     delivered_mid_turn_count: int = 0
+
+
+@dataclass
+class AgyUpdateResult:
+    ok: bool
+    updated: bool
+    before_version: str | None = None
+    after_version: str | None = None
+    output: str = ""
+    error: str | None = None
+
+
+def binary_fingerprint(agy_bin: str) -> tuple[int, int, int, int] | None:
+    """Return (st_dev, st_ino, st_mtime_ns, st_size) for the resolved `agy` binary."""
+    raw = Path(agy_bin)
+    resolved: Path | None = None
+    if raw.is_absolute() or raw.exists():
+        resolved = raw
+    else:
+        found = shutil.which(agy_bin)
+        if found:
+            resolved = Path(found)
+    if resolved is None:
+        return None
+    try:
+        st = os.stat(resolved)
+    except OSError:
+        return None
+    return (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size)
+
+
+def _clean_cli_lines(raw: str) -> list[str]:
+    """Strip ANSI escape codes and CR spinner overwrites into clean non-empty lines."""
+    lines: list[str] = []
+    for raw_line in raw.splitlines():
+        clean = _ANSI_RE.sub("", raw_line)
+        if "\r" in clean:
+            clean = clean.split("\r")[-1]
+        clean = clean.strip()
+        if clean:
+            lines.append(clean)
+    return lines
 
 
 class ActiveRun:
@@ -788,6 +831,9 @@ class AgyRunner:
         )
         self._trace = trace
         self._settings_cache: tuple[int, dict[str, Any] | None] | None = None
+        self._update_lock = asyncio.Lock()
+        self._last_stale_update_at: float = 0.0
+        self._stale_update_cooldown_seconds: float = 300.0
         self._acp: Any = None
         if use_acp:
             from acp_client import AcpClient
@@ -798,6 +844,7 @@ class AgyRunner:
                 sock_path=self.sock_path,
                 idle_timeout=acp_idle_timeout,
                 trace=self._trace,
+                on_stale_model_update=self._try_update_on_stale_model,
             )
 
     def _trace_event(
@@ -851,6 +898,143 @@ class AgyRunner:
     ) -> None:
         if self._acp is not None:
             await self._acp.recycle_if_stale(reason=reason)
+
+    async def get_agy_version(self, *, timeout: float = 10.0) -> str | None:
+        """Return the installed `agy --version` string, or None if unavailable."""
+        env = _build_child_env()
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                self.agy_bin,
+                "--version",
+                env=env,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            stdout_b, _ = await _communicate_with_timeout(proc, timeout, "agy --version")
+        except (OSError, TimeoutError, RuntimeError):
+            return None
+        if proc.returncode != 0:
+            return None
+        lines = _clean_cli_lines(stdout_b.decode("utf-8", errors="replace"))
+        if not lines:
+            return None
+        ver = lines[0]
+        if len(ver) > 64 or ver.startswith("{"):
+            return None
+        return ver
+
+    async def update_agy(
+        self,
+        *,
+        timeout: float = 90.0,
+        reason: str = "manual",
+        recycle_acp: bool = True,
+    ) -> AgyUpdateResult:
+        """Run `agy update` (serialized), compare binary/version, and optionally recycle ACP."""
+        async with self._update_lock:
+            fp_before = binary_fingerprint(self.agy_bin)
+            before_ver = await self.get_agy_version(timeout=min(10.0, timeout))
+            env = _build_child_env()
+            env.pop("AGY_CLI_DISABLE_AUTO_UPDATE", None)
+            try:
+                try:
+                    proc = await asyncio.create_subprocess_exec(
+                        self.agy_bin,
+                        "update",
+                        env=env,
+                        stdout=asyncio.subprocess.PIPE,
+                        stderr=asyncio.subprocess.PIPE,
+                        limit=STREAM_BUFFER_LIMIT,
+                    )
+                    stdout_b, stderr_b = await _communicate_with_timeout(
+                        proc, timeout, "agy update"
+                    )
+                except (OSError, TimeoutError, RuntimeError) as exc:
+                    fp_after = binary_fingerprint(self.agy_bin)
+                    updated = bool(
+                        fp_before is not None
+                        and fp_after is not None
+                        and fp_after != fp_before
+                    )
+                    res = AgyUpdateResult(
+                        ok=False,
+                        updated=updated,
+                        before_version=before_ver,
+                        after_version=before_ver,
+                        output="",
+                        error=str(exc) or type(exc).__name__,
+                    )
+                    self._trace_event(
+                        "agy_update",
+                        reason=reason,
+                        ok=res.ok,
+                        updated=res.updated,
+                        before_version=res.before_version,
+                        after_version=res.after_version,
+                        error=res.error,
+                    )
+                    return res
+
+                out_lines = _clean_cli_lines(stdout_b.decode("utf-8", errors="replace"))
+                err_lines = _clean_cli_lines(stderr_b.decode("utf-8", errors="replace"))
+                clean_out = "\n".join(out_lines)
+                clean_err = "\n".join(err_lines)
+                combined_out = "\n".join(p for p in (clean_out, clean_err) if p)
+
+                fp_after = binary_fingerprint(self.agy_bin)
+                updated = bool(
+                    fp_before is not None
+                    and fp_after is not None
+                    and fp_after != fp_before
+                )
+                after_ver = (
+                    await self.get_agy_version(timeout=min(10.0, timeout))
+                    if updated
+                    else before_ver
+                )
+                ok = proc.returncode == 0
+                err_msg = (
+                    None
+                    if ok
+                    else (clean_err or clean_out or f"agy update exited {proc.returncode}")
+                )
+                res = AgyUpdateResult(
+                    ok=ok,
+                    updated=updated,
+                    before_version=before_ver,
+                    after_version=after_ver,
+                    output=combined_out,
+                    error=err_msg,
+                )
+                self._trace_event(
+                    "agy_update",
+                    reason=reason,
+                    ok=res.ok,
+                    updated=res.updated,
+                    before_version=res.before_version,
+                    after_version=res.after_version,
+                    error=res.error,
+                )
+                return res
+            finally:
+                if recycle_acp:
+                    await self._recycle_acp_if_binary_updated(f"binary_updated_after_{reason}")
+
+    async def _try_update_on_stale_model(self) -> bool:
+        """Run a cooldown-limited `agy update` before recycling ACP on a stale-model error."""
+        now = time.monotonic()
+        if (
+            self._last_stale_update_at > 0
+            and (now - self._last_stale_update_at) < self._stale_update_cooldown_seconds
+        ):
+            return False
+        self._last_stale_update_at = now
+        res = await self.update_agy(
+            timeout=90.0,
+            reason="stale_model_recovery",
+            recycle_acp=False,
+        )
+        return bool(res.updated)
 
     async def run_turn(
         self,
@@ -1369,12 +1553,8 @@ class AgyRunner:
             await self._recycle_acp_if_binary_updated("binary_updated_after_models")
         raw = stdout_b.decode("utf-8", errors="replace")
         models: list[tuple[str, str]] = []
-        for raw_line in raw.splitlines():
-            clean = _ANSI_RE.sub("", raw_line)
-            if "\r" in clean:
-                clean = clean.split("\r")[-1]
-            clean = clean.strip()
-            if not clean or clean.startswith("Fetching available models"):
+        for clean in _clean_cli_lines(raw):
+            if clean.startswith("Fetching available models"):
                 continue
             parts = clean.split(None, 1)
             if len(parts) == 2 and "-" in parts[0]:

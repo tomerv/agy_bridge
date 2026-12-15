@@ -49,7 +49,7 @@ BOT_COMMANDS = [
     BotCommand("files", "List or re-send artifacts in this topic's outbox"),
     BotCommand("usage", "Show model quota usage (/usage raw for raw JSON)"),
     BotCommand("model", "View or switch the model / Orchestrator pair for this topic"),
-    BotCommand("restart", "Restart the service"),
+    BotCommand("restart", "Update agy (if available) and restart the service"),
     BotCommand("reboot", "Reboot the machine hosting the service"),
 ]
 
@@ -1318,10 +1318,17 @@ class BridgeCommandsMixin:
             elapsed_ms=round((time.monotonic() - t0) * 1000, 1),
         )
 
-    async def _commit_offset_and_notice(self, thread_id: int, kind: str) -> None:
-        self.store.set_meta(
-            "pending_startup_notice", json.dumps({"thread_id": thread_id, "kind": kind})
-        )
+    async def _commit_offset_and_notice(
+        self,
+        thread_id: int,
+        kind: str,
+        *,
+        extra: dict[str, Any] | None = None,
+    ) -> None:
+        payload: dict[str, Any] = {"thread_id": thread_id, "kind": kind}
+        if extra:
+            payload.update(extra)
+        self.store.set_meta("pending_startup_notice", json.dumps(payload))
         if self.app.updater is not None and self.app.updater.running:
             try:
                 await self.app.updater.stop()
@@ -1336,9 +1343,30 @@ class BridgeCommandsMixin:
 
     async def _cmd_restart(self, thread_id: int) -> None:
         await self._send_html(
-            thread_id, "🔄 Restarting <code>agy-bridge.service</code>..."
+            thread_id,
+            "🔄 Checking for <code>agy</code> updates and restarting <code>agy-bridge.service</code>...",
         )
-        await self._commit_offset_and_notice(thread_id, "restart")
+        update_extra: dict[str, Any] = {}
+        try:
+            upd = await self.runner.update_agy(
+                timeout=45.0, reason="cmd_restart", recycle_acp=False
+            )
+            update_extra = {
+                "agy_updated": upd.updated,
+                "agy_before": upd.before_version,
+                "agy_after": upd.after_version,
+                "agy_update_error": None if upd.ok else upd.error,
+            }
+        except Exception as exc:
+            err_txt = format_exception_text(exc)
+            LOGGER.warning("agy update check during /restart failed: %s", err_txt)
+            update_extra = {
+                "agy_updated": False,
+                "agy_before": None,
+                "agy_after": None,
+                "agy_update_error": err_txt,
+            }
+        await self._commit_offset_and_notice(thread_id, "restart", extra=update_extra)
         proc = await asyncio.create_subprocess_exec(
             self.config.systemctl_bin,
             "--user",
@@ -1356,6 +1384,7 @@ class BridgeCommandsMixin:
             returncode=proc.returncode,
             ok=(proc.returncode == 0),
             error=err,
+            **update_extra,
             level=(logging.INFO if proc.returncode == 0 else logging.WARNING),
         )
         if proc.returncode != 0:

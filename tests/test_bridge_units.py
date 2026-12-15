@@ -25,6 +25,7 @@ from _test_logging import configure_test_logging  # noqa: E402
 configure_test_logging()
 
 from acp_client import AcpError  # noqa: E402
+from agy_runner import AgyUpdateResult  # noqa: E402
 from bridge import (  # noqa: E402
     MAX_AUTO_RESUME_ATTEMPTS,
     AgyBridge,
@@ -1690,6 +1691,99 @@ class DeliverFinalMessageTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("/model", joined)
         self.assertIn("/restart", joined)
         self.assertNotIn("Internal bridge error", joined)
+
+    async def test_cmd_restart_updates_agy_and_startup_notice_reports_versions(self) -> None:
+        fake_proc = mock.MagicMock()
+        fake_proc.returncode = 0
+        fake_proc.communicate = mock.AsyncMock(return_value=(b"", b""))
+
+        with (
+            mock.patch.object(
+                self.bridge.runner,
+                "update_agy",
+                new=mock.AsyncMock(
+                    return_value=AgyUpdateResult(
+                        ok=True,
+                        updated=True,
+                        before_version="1.5.30",
+                        after_version="1.5.31",
+                    )
+                ),
+            ) as upd_mock,
+            mock.patch.object(self.bridge, "_send_html", new=mock.AsyncMock()),
+            mock.patch.object(self.bridge, "_send_plain", new=mock.AsyncMock()) as send_plain,
+            mock.patch("bridge_commands.asyncio.create_subprocess_exec", new=mock.AsyncMock(return_value=fake_proc)),
+        ):
+            await self.bridge._cmd_restart(42)
+
+            upd_mock.assert_awaited_once_with(timeout=45.0, reason="cmd_restart", recycle_acp=False)
+            notice_raw = self.bridge.store.get_meta("pending_startup_notice")
+            assert notice_raw is not None
+            notice = json.loads(notice_raw)
+            self.assertTrue(notice["agy_updated"])
+            self.assertEqual(notice["agy_before"], "1.5.30")
+            self.assertEqual(notice["agy_after"], "1.5.31")
+            self.assertIsNone(notice["agy_update_error"])
+
+            await self.bridge._deliver_pending_startup_notice()
+            self.assertEqual(
+                send_plain.await_args_list[-1].args,
+                (42, "✅ Bridge restarted and reconnected (updated agy 1.5.30 → 1.5.31)."),
+            )
+
+        # Even if update_agy raises, /restart still executes systemctl and reports notice cleanly.
+        self.bridge._stop_event.clear()
+        with (
+            mock.patch.object(
+                self.bridge.runner,
+                "update_agy",
+                new=mock.AsyncMock(side_effect=RuntimeError("boom")),
+            ),
+            mock.patch.object(self.bridge, "_send_html", new=mock.AsyncMock()),
+            mock.patch.object(self.bridge, "_send_plain", new=mock.AsyncMock()) as send_plain2,
+            mock.patch("bridge_commands.asyncio.create_subprocess_exec", new=mock.AsyncMock(return_value=fake_proc)) as sub_mock,
+        ):
+            await self.bridge._cmd_restart(42)
+            sub_mock.assert_awaited_once()
+            await self.bridge._deliver_pending_startup_notice()
+            self.assertIn("agy update check failed: boom", send_plain2.await_args_list[-1].args[1])
+
+        # Unchanged version keeps clean default notice.
+        self.bridge.store.set_meta(
+            "pending_startup_notice",
+            json.dumps({"thread_id": 42, "kind": "restart", "agy_updated": False}),
+        )
+        with mock.patch.object(self.bridge, "_send_plain", new=mock.AsyncMock()) as send_plain3:
+            await self.bridge._deliver_pending_startup_notice()
+        self.assertEqual(
+            send_plain3.await_args_list[-1].args,
+            (42, "✅ Bridge restarted and reconnected."),
+        )
+
+    async def test_periodic_agy_update_check_loop_runs_and_stops_cleanly(self) -> None:
+        self.bridge.config.agy_update_check_interval = 0.02
+        called = asyncio.Event()
+
+        async def _fake_update(**kwargs: object) -> AgyUpdateResult:
+            called.set()
+            return AgyUpdateResult(
+                ok=True,
+                updated=False,
+                before_version="1.5.31",
+                after_version="1.5.31",
+            )
+
+        with mock.patch.object(self.bridge.runner, "update_agy", side_effect=_fake_update) as upd_mock:
+            task = asyncio.create_task(self.bridge._agy_update_check_loop())
+            await asyncio.wait_for(called.wait(), timeout=2.0)
+            self.bridge._stop_event.set()
+            await asyncio.wait_for(task, timeout=2.0)
+
+        upd_mock.assert_called()
+        self.assertEqual(
+            upd_mock.call_args.kwargs,
+            {"timeout": 90.0, "reason": "periodic", "recycle_acp": True},
+        )
 
 
 class CollectDiskUsageTest(unittest.TestCase):

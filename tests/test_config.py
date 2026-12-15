@@ -82,6 +82,7 @@ class ConfigTest(unittest.TestCase):
                     "AGY_BRIDGE_DB",
                     "AGY_EXTRA_ARGS",
                     "AGY_LOW_QUOTA_THRESHOLD",
+                    "AGY_UPDATE_CHECK_INTERVAL",
                 )
                 if k in os.environ
             }
@@ -90,10 +91,23 @@ class ConfigTest(unittest.TestCase):
                 self.assertEqual(cfg.db_path, DEFAULT_DB_PATH)
                 self.assertEqual(cfg.low_quota_threshold_percent, 35.0)
                 self.assertEqual(cfg.agy_extra_args, ["--dangerously-skip-permissions", "--effort", "high"])
+                self.assertEqual(cfg.agy_update_check_interval, 14400.0)
                 self.assertEqual(DEFAULT_ENV_PATH, Path("/home/agy/.config/agy-bridge/bridge.env"))
                 fallback_spec = cfg.preset_spec("unknown-preset")
                 self.assertEqual(fallback_spec["model"], "unknown-preset")
+
+                cfg_file.write_text(
+                    json.dumps({"agy_update_check_interval_seconds": 3600}),
+                    encoding="utf-8",
+                )
+                cfg_custom = BridgeConfig.from_env(env_file=env_file, config_file=cfg_file)
+                self.assertEqual(cfg_custom.agy_update_check_interval, 3600.0)
+
+                os.environ["AGY_UPDATE_CHECK_INTERVAL"] = "600"
+                cfg_env = BridgeConfig.from_env(env_file=env_file, config_file=cfg_file)
+                self.assertEqual(cfg_env.agy_update_check_interval, 600.0)
             finally:
+                os.environ.pop("AGY_UPDATE_CHECK_INTERVAL", None)
                 os.environ.update(saved)
 
     def test_invalid_json_in_config_raises(self) -> None:

@@ -308,6 +308,12 @@ import time
 from pathlib import Path
 
 args = sys.argv[1:]
+if args == ["--version"]:
+    print("1.5.99")
+    sys.exit(0)
+if args[:1] == ["update"]:
+    print("✓ You are already on the latest version.")
+    sys.exit(0)
 if args and args[0] == "models":
     print("gemini-4-neon-high             Gemini 4 Neon (High)")
     print("gemini-4-hydrogen-high         Gemini 4 Hydrogen (High)")
@@ -1166,7 +1172,7 @@ class BridgeEndToEndTest(unittest.IsolatedAsyncioTestCase):
             )
             await asyncio.sleep(0.2)
             self.assertFalse(
-                any("Restarting <code>agy-bridge.service</code>" in str(c["payload"].get("text", "")) for c in self.tg_mock.calls_for("sendMessage"))
+                any("restarting <code>agy-bridge.service</code>" in str(c["payload"].get("text", "")) for c in self.tg_mock.calls_for("sendMessage"))
             )
         finally:
             await bridge2.stop()
@@ -2480,7 +2486,7 @@ class BridgeEndToEndTest(unittest.IsolatedAsyncioTestCase):
                     "❓ Unknown command <code>/abcd</code>\n\n" in t
                     and "<code>MEMORY.md</code>" in t
                     and "List or re-send artifacts in this topic&#x27;s outbox" in t
-                    and "Restart the service" in t
+                    and "Update agy (if available) and restart the service" in t
                     and "Reboot the machine hosting the service" in t
                     and "agy-bridge.service" not in t
                     and "service/compact" not in t

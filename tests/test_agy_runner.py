@@ -653,6 +653,106 @@ print(json.dumps({{"event": "result", "result": {{"status": "SUCCESS"}}}}), flus
             "📋 **Steps (1/2)**\n✅ Edit code\n🔄 **Run tests**\n\n✓ ✏️ Editing `app.py`",
         )
 
+    async def test_get_agy_version_and_update_agy(self) -> None:
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            mode_file = root / "upd_mode.txt"
+            fake_agy = root / "fake-agy"
+
+            def _make_script(ver: str) -> str:
+                return f"""#!/usr/bin/env python3
+import os, sys
+from pathlib import Path
+
+args = sys.argv[1:]
+mode_file = Path({str(mode_file)!r})
+target = Path({str(fake_agy)!r})
+
+if args == ["--version"]:
+    if mode_file.exists() and mode_file.read_text(encoding="utf-8").strip() == "bad_ver":
+        sys.exit(2)
+    print({ver!r})
+    sys.exit(0)
+
+if args == ["update"]:
+    assert "AGY_CLI_DISABLE_AUTO_UPDATE" not in os.environ
+    mode = mode_file.read_text(encoding="utf-8").strip() if mode_file.exists() else "noop"
+    if mode == "noop":
+        print("✓ You are already on the latest version.")
+        sys.exit(0)
+    if mode == "fail":
+        print("network down", file=sys.stderr)
+        sys.exit(1)
+    if mode == "upgrade":
+        tmp = target.with_suffix(".new")
+        tmp.write_text(target.read_text(encoding="utf-8").replace({ver!r}, "1.5.31"), encoding="utf-8")
+        tmp.chmod(0o755)
+        tmp.replace(target)
+        print("✓ Updated to 1.5.31")
+        sys.exit(0)
+sys.exit(1)
+"""
+
+            fake_agy.write_text(_make_script("1.5.30"), encoding="utf-8")
+            fake_agy.chmod(0o755)
+            runner = AgyRunner(agy_bin=str(fake_agy))
+
+            # 1. Version check + failed version check
+            self.assertEqual(await runner.get_agy_version(), "1.5.30")
+            mode_file.write_text("bad_ver", encoding="utf-8")
+            self.assertIsNone(await runner.get_agy_version())
+
+            # 2. Update noop (already latest) with AGY_CLI_DISABLE_AUTO_UPDATE cleared in child env
+            mode_file.write_text("noop", encoding="utf-8")
+            saved_disable = os.environ.get("AGY_CLI_DISABLE_AUTO_UPDATE")
+            os.environ["AGY_CLI_DISABLE_AUTO_UPDATE"] = "true"
+            try:
+                fake_acp = mock.AsyncMock()
+                runner._acp = fake_acp
+                res_noop = await runner.update_agy(reason="periodic", recycle_acp=True)
+                self.assertTrue(res_noop.ok)
+                self.assertFalse(res_noop.updated)
+                self.assertEqual(res_noop.before_version, "1.5.30")
+                self.assertEqual(res_noop.after_version, "1.5.30")
+                fake_acp.recycle_if_stale.assert_awaited_once()
+
+                # 3. Real binary upgrade swaps file atomically and reports 1.5.30 -> 1.5.31
+                mode_file.write_text("upgrade", encoding="utf-8")
+                fake_acp.recycle_if_stale.reset_mock()
+                res_up = await runner.update_agy(reason="manual", recycle_acp=True)
+                self.assertTrue(res_up.ok)
+                self.assertTrue(res_up.updated)
+                self.assertEqual(res_up.before_version, "1.5.30")
+                self.assertEqual(res_up.after_version, "1.5.31")
+                fake_acp.recycle_if_stale.assert_awaited_once()
+
+                # 4. Failed update returns ok=False and error message
+                mode_file.write_text("fail", encoding="utf-8")
+                res_fail = await runner.update_agy(reason="manual", recycle_acp=False)
+                self.assertFalse(res_fail.ok)
+                self.assertFalse(res_fail.updated)
+                self.assertIn("network down", res_fail.error or "")
+
+                # 5. Stale-model update callback respects cooldown
+                mode_file.write_text("noop", encoding="utf-8")
+                with mock.patch.object(
+                    runner,
+                    "update_agy",
+                    new=mock.AsyncMock(
+                        return_value=mock.MagicMock(updated=True)
+                    ),
+                ) as upd_mock:
+                    self.assertTrue(await runner._try_update_on_stale_model())
+                    self.assertFalse(await runner._try_update_on_stale_model())
+                    self.assertEqual(upd_mock.await_count, 1)
+            finally:
+                if saved_disable is None:
+                    os.environ.pop("AGY_CLI_DISABLE_AUTO_UPDATE", None)
+                else:
+                    os.environ["AGY_CLI_DISABLE_AUTO_UPDATE"] = saved_disable
+
 
 async def _async_append(lst: list[str], val: str) -> None:
     lst.append(val)
