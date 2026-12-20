@@ -567,7 +567,35 @@ def _plural_turns(n: int) -> str:
     return "1 turn" if n == 1 else f"{n} turns"
 
 
-def format_turn_spend_inline(turn: dict[str, Any]) -> str:
+def format_turn_interval(
+    finished_at: float | None,
+    duration_s: float | None = None,
+    *,
+    now: datetime | None = None,
+) -> str | None:
+    """Format a turn's start–end wall-clock interval from `finished_at` and `duration_s`."""
+    if finished_at is None:
+        return None
+    ref = now if now is not None else datetime.now().astimezone()
+    tz = ref.tzinfo
+    end_dt = datetime.fromtimestamp(float(finished_at), tz=tz)
+    if duration_s is None:
+        if end_dt.date() == ref.date():
+            return end_dt.strftime("%H:%M:%S")
+        return end_dt.strftime("%b %d %H:%M:%S")
+    start_dt = datetime.fromtimestamp(
+        float(finished_at) - max(0.0, float(duration_s)), tz=tz
+    )
+    if start_dt.date() == end_dt.date():
+        if end_dt.date() == ref.date():
+            return f"{start_dt.strftime('%H:%M:%S')}–{end_dt.strftime('%H:%M:%S')}"
+        return f"{start_dt.strftime('%b %d %H:%M:%S')}–{end_dt.strftime('%H:%M:%S')}"
+    return f"{start_dt.strftime('%b %d %H:%M:%S')}–{end_dt.strftime('%b %d %H:%M:%S')}"
+
+
+def format_turn_spend_inline(
+    turn: dict[str, Any], *, now: datetime | None = None
+) -> str:
     """Format a single turn's spend record into one compact human-readable line."""
     estimated = bool(turn.get("estimated"))
     tot_usd = turn.get("total_usd")
@@ -586,6 +614,11 @@ def format_turn_spend_inline(turn: dict[str, Any]) -> str:
             usd_str = f"{usd_str} ({format_usd(float(min_usd))}–{format_usd(float(max_usd))})"
 
     meta_parts: list[str] = []
+    interval = format_turn_interval(
+        turn.get("finished_at"), turn.get("duration_s"), now=now
+    )
+    if interval:
+        meta_parts.append(interval)
     tot_tok = turn.get("total_tokens")
     if tot_tok is not None:
         meta_parts.append(f"{format_tokens_short(tot_tok)} tok")
@@ -623,6 +656,7 @@ def format_cost_html(
     session_summary: dict[str, Any] | None = None,
     last_turn: dict[str, Any] | None = None,
     show_by_topic: bool = True,
+    now: datetime | None = None,
 ) -> str:
     """Render a Telegram HTML report for `/cost` with consistent window scope."""
     lines = [f"<b>💰 Estimated API Cost — {html.escape(title)}</b>"]
@@ -701,7 +735,7 @@ def format_cost_html(
             )
         if last_turn is not None:
             lines.append(
-                f"  • <b>Last turn:</b> {html.escape(format_turn_spend_inline(last_turn))}"
+                f"  • <b>Last turn:</b> {html.escape(format_turn_spend_inline(last_turn, now=now))}"
             )
 
     lines.append("\n<i>Views: /cost 24h · /cost 7d · /cost 30d · /cost topic · /cost all</i>")

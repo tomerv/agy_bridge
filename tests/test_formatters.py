@@ -29,6 +29,7 @@ from agy_bridge.telegram.formatters import (  # noqa: E402
     format_status_html,
     format_tokens_short,
     format_turn_error_markdown,
+    format_turn_interval,
     format_usage_html,
     format_usd,
     format_weekly_reset,
@@ -743,6 +744,45 @@ class FormattersAndModelsTest(unittest.TestCase):
             spend_footer="<b>Bridge spend:</b> 24h $0.420 · 7d $1.20 (<code>/cost</code> for details)",
         )
         self.assertIn("\n\n💰 <b>Bridge spend:</b> 24h $0.420 · 7d $1.20", usage_html)
+
+    def test_format_turn_interval_and_cost_last_turn_interval(self) -> None:
+        tz = timezone.utc
+        ref = datetime(2026, 12, 20, 19, 25, 0, tzinfo=tz)
+        # Same day
+        same_end = datetime(2026, 12, 20, 18, 16, 33, tzinfo=tz).timestamp()
+        self.assertEqual(format_turn_interval(same_end, 16.0, now=ref), "18:16:17–18:16:33")
+        # Previous day
+        prev_end = datetime(2026, 12, 19, 14, 10, 45, tzinfo=tz).timestamp()
+        self.assertEqual(format_turn_interval(prev_end, 30.0, now=ref), "Dec 19 14:10:15–14:10:45")
+        # Crossed midnight
+        cross_end = datetime(2026, 12, 20, 0, 1, 20, tzinfo=tz).timestamp()
+        self.assertEqual(format_turn_interval(cross_end, 130.0, now=ref), "Dec 19 23:59:10–Dec 20 00:01:20")
+        # duration_s=None fallback and finished_at=None
+        self.assertEqual(format_turn_interval(same_end, None, now=ref), "18:16:33")
+        self.assertEqual(format_turn_interval(prev_end, None, now=ref), "Dec 19 14:10:45")
+        self.assertIsNone(format_turn_interval(None, 10.0, now=ref))
+
+        rendered = format_cost_html(
+            title="Past 24h",
+            summary={"turns": 0},
+            topic_label="General",
+            last_turn={
+                "total_usd": 0.072,
+                "total_tokens": 250_000,
+                "duration_s": 16.0,
+                "finished_at": same_end,
+                "estimated": False,
+                "by_model": [
+                    {"model": "gemini-4-neon", "total_usd": 0.036},
+                    {"model": "gemini-4-hydrogen", "total_usd": 0.036},
+                ],
+            },
+            now=ref,
+        )
+        self.assertIn(
+            "• <b>Last turn:</b> $0.072 (18:16:17–18:16:33 · 250K tok · 16s — Gemini 4 Neon $0.036 + Gemini 4 Hydrogen $0.036)",
+            rendered,
+        )
 
 
 if __name__ == "__main__":
