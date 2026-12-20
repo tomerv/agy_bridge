@@ -171,6 +171,7 @@ class AgyBridge(
             ("status", self._on_cmd_status),
             ("files", self._on_cmd_files),
             ("usage", self._on_cmd_usage),
+            ("cost", self._on_cmd_cost),
             ("model", self._on_cmd_model),
             ("restart", self._on_cmd_restart),
             ("reboot", self._on_cmd_reboot),
@@ -1479,6 +1480,28 @@ class AgyBridge(
                 has_questions=bool(result.pending_questions),
                 error=result.error,
             )
+            try:
+                self.store.record_turn_cost(
+                    thread_id=tid,
+                    conversation_id=result.conversation_id or conv_id,
+                    kind=turn_kind,
+                    model=getattr(result, "model", None),
+                    status=result.status,
+                    duration_s=(
+                        getattr(result, "duration_seconds", None)
+                        if getattr(result, "duration_seconds", None) is not None
+                        else elapsed_ms / 1000.0
+                    ),
+                    total_tokens=getattr(result, "total_tokens", None),
+                    token_usage=getattr(result, "token_usage", None),
+                    cost_usd=result_cost,
+                )
+            except Exception as exc:
+                LOGGER.warning(
+                    "Failed persisting turn cost for topic %s: %s",
+                    tid,
+                    format_exception_text(exc),
+                )
             if result.conversation_id and result.conversation_id != conv_id:
                 self.store.set_conversation_id(tid, result.conversation_id)
 

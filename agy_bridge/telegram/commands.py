@@ -20,10 +20,12 @@ from telegram.ext import ContextTypes
 from agy_bridge.core.topic_state import QueueItem, _html_to_preview
 from agy_bridge.telegram.formatters import (
     DiskUsage,
+    format_cost_html,
     format_duration_str,
     format_size,
     format_status_html,
     format_usage_html,
+    format_usd,
     read_uptime_str,
     resolve_model_label,
 )
@@ -49,6 +51,7 @@ BOT_COMMANDS = [
     BotCommand("status", "Show system, bridge, agy/ACP versions, and topic status"),
     BotCommand("files", "List or re-send artifacts in this topic's outbox"),
     BotCommand("usage", "Show model quota usage (/usage raw for raw JSON)"),
+    BotCommand("cost", "Show estimated API $ cost (24h, 7d, 30d, topic, all)"),
     BotCommand("model", "View or switch the model / Orchestrator pair for this topic"),
     BotCommand("restart", "Update agy (if available) and restart the service"),
     BotCommand("reboot", "Reboot the machine hosting the service"),
@@ -365,6 +368,10 @@ class BridgeCommandsMixin:
     async def _on_cmd_usage(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if (tid := self._authorized_thread(update)) is not None:
             await self._cmd_usage(tid, " ".join(context.args).strip())
+
+    async def _on_cmd_cost(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if (tid := self._authorized_thread(update)) is not None:
+            await self._cmd_cost(tid, " ".join(context.args).strip())
 
     async def _on_cmd_model(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if (tid := self._authorized_thread(update)) is None:
@@ -906,6 +913,26 @@ class BridgeCommandsMixin:
             else:
                 quota_hold_summary = "paused (manual /resume)"
 
+        conv_id = topic_row.get("conversation_id")
+        session_cost = (
+            self.store.summarize_costs(thread_id=thread_id, conversation_id=conv_id)
+            if conv_id
+            else None
+        )
+        last_turn = self.store.get_latest_turn_cost(thread_id=thread_id)
+        spend_parts: list[str] = []
+        if session_cost and int(session_cost.get("turns") or 0) > 0:
+            s_turns = int(session_cost["turns"])
+            t_word = "turn" if s_turns == 1 else "turns"
+            spend_parts.append(
+                f"session {format_usd(float(session_cost['total_usd']), estimated=bool(session_cost['any_estimated']))} ({s_turns} {t_word})"
+            )
+        if last_turn is not None and last_turn.get("total_usd") is not None:
+            spend_parts.append(
+                f"last {format_usd(float(last_turn['total_usd']), estimated=bool(last_turn.get('estimated')))}"
+            )
+        spend_summary = " · ".join(spend_parts) if spend_parts else None
+
         text = format_status_html(
             label=label,
             uptime=read_uptime_str(),
@@ -927,7 +954,8 @@ class BridgeCommandsMixin:
             active_topics=sum(1 for s in self.topics.values() if s.turn_busy),
             model_label=model_label,
             workspace=ws,
-            conv_id=topic_row.get("conversation_id"),
+            conv_id=conv_id,
+            spend_summary=spend_summary,
         )
         await self._send_html(thread_id, text)
         self._log_action(
@@ -1183,12 +1211,105 @@ class BridgeCommandsMixin:
             )
             return
 
-        text = format_usage_html(usage, self.config.low_quota_threshold_percent)
+        now_ts = time.time()
+        c24 = self.store.summarize_costs(since_ts=now_ts - 86400)
+        c7 = self.store.summarize_costs(since_ts=now_ts - 7 * 86400)
+        spend_footer = (
+            f"<b>Bridge spend:</b> 24h {format_usd(c24['total_usd'], estimated=bool(c24['any_estimated']))} · "
+            f"7d {format_usd(c7['total_usd'], estimated=bool(c7['any_estimated']))} (<code>/cost</code> for details)"
+            if int(c7.get("turns") or 0) > 0
+            else None
+        )
+        text = format_usage_html(
+            usage,
+            self.config.low_quota_threshold_percent,
+            spend_footer=spend_footer,
+        )
         await _finish(text, parse_mode="HTML")
         self._log_action(
             "cmd_usage",
             tid=thread_id,
             mode=mode_lbl,
+            ok=True,
+            elapsed_ms=round((time.monotonic() - t0) * 1000, 1),
+        )
+
+    async def _cmd_cost(self, thread_id: int, arg: str = "") -> None:
+        t0 = time.monotonic()
+        self._ensure_topic_provisioned(thread_id)
+        topic_row = self.store.get_topic(thread_id) or {}
+        label = str(
+            topic_row.get("label") or ("General" if thread_id == 1 else f"Topic {thread_id}")
+        )
+        mode = arg.strip().lower()
+        now_ts = time.time()
+        if mode in ("", "24h", "1d"):
+            title = "Past 24h"
+            since_ts: float | None = now_ts - 86400
+            filter_tid: int | None = None
+            show_by_topic = True
+            mode_lbl = "24h"
+        elif mode == "7d":
+            title = "Past 7d"
+            since_ts = now_ts - 7 * 86400
+            filter_tid = None
+            show_by_topic = True
+            mode_lbl = "7d"
+        elif mode == "30d":
+            title = "Past 30d"
+            since_ts = now_ts - 30 * 86400
+            filter_tid = None
+            show_by_topic = True
+            mode_lbl = "30d"
+        elif mode == "all":
+            title = "All Time"
+            since_ts = None
+            filter_tid = None
+            show_by_topic = True
+            mode_lbl = "all"
+        elif mode == "topic":
+            title = f"Topic: {label}"
+            since_ts = None
+            filter_tid = thread_id
+            show_by_topic = False
+            mode_lbl = "topic"
+        else:
+            self._log_action(
+                "cmd_cost",
+                tid=thread_id,
+                mode="invalid",
+                arg=arg,
+                ok=False,
+                elapsed_ms=round((time.monotonic() - t0) * 1000, 1),
+            )
+            await self._send_html(
+                thread_id, "Usage: <code>/cost [24h|7d|30d|topic|all]</code>"
+            )
+            return
+
+        conv_id = topic_row.get("conversation_id")
+        summary = self.store.summarize_costs(since_ts=since_ts, thread_id=filter_tid)
+        session_summary = (
+            self.store.summarize_costs(thread_id=thread_id, conversation_id=conv_id)
+            if conv_id
+            else None
+        )
+        last_turn = self.store.get_latest_turn_cost(thread_id=thread_id)
+        text = format_cost_html(
+            title=title,
+            summary=summary,
+            topic_label=label,
+            session_summary=session_summary,
+            last_turn=last_turn,
+            show_by_topic=show_by_topic,
+        )
+        await self._send_html(thread_id, text)
+        self._log_action(
+            "cmd_cost",
+            tid=thread_id,
+            mode=mode_lbl,
+            turns=summary.get("turns"),
+            total_usd=summary.get("total_usd"),
             ok=True,
             elapsed_ms=round((time.monotonic() - t0) * 1000, 1),
         )

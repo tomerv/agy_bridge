@@ -356,6 +356,7 @@ def format_status_html(
     model_label: str,
     workspace: str | Path,
     conv_id: str | None,
+    spend_summary: str | None = None,
 ) -> str:
     """Render a clean, structured Telegram HTML message for /status."""
     state_badge = (
@@ -429,6 +430,8 @@ def format_status_html(
     )
     if quota_hold_summary:
         lines.append(f"  • <b>Quota hold:</b> ⏸️ {html.escape(quota_hold_summary)}")
+    if spend_summary:
+        lines.append(f"  • <b>Spend:</b> {html.escape(spend_summary)}")
     return "\n".join(lines)
 
 
@@ -447,7 +450,10 @@ def _should_omit_reset_line(
 
 
 def format_usage_html(
-    usage: dict[str, Any], threshold: float, now: datetime | None = None
+    usage: dict[str, Any],
+    threshold: float,
+    now: datetime | None = None,
+    spend_footer: str | None = None,
 ) -> str:
     """Render a clean Telegram HTML summary for /usage (without auto-selection footer)."""
     ref = now if now is not None else datetime.now(timezone.utc)
@@ -481,6 +487,224 @@ def format_usage_html(
             if not _should_omit_reset_line(weekly, week_reset_iso, ref):
                 week_rst = format_weekly_reset(week_reset_iso, now=ref)
                 lines.append(f"    resets {html.escape(week_rst)}")
+    if spend_footer:
+        lines.append(f"\n💰 {spend_footer}")
+    return "\n".join(lines)
+
+
+_COST_MODEL_DISPLAY_NAMES: dict[str, str] = {
+    "gemini-4-neon": "Gemini 4 Neon",
+    "gemini-4-hydrogen": "Gemini 4 Hydrogen",
+    "gemini-4-carbon": "Gemini 4 Carbon",
+    "gemini-helium": "Gemini Helium",
+    "claude-opus-5-5": "Claude Opus 5.5",
+    "claude-sonnet-5-5": "Claude Sonnet 5.5",
+    "claude-haiku-5-5": "Claude Haiku 5.5",
+    "claude-opus-5": "Claude Opus 5",
+    "claude-sonnet-5": "Claude Sonnet 5",
+    "claude-haiku-4-5": "Claude Haiku 4.5",
+}
+
+
+def format_usd(val: float, *, estimated: bool = False) -> str:
+    """Format a USD cost value cleanly, prefixing `~` when estimated."""
+    num = float(val or 0.0)
+    prefix = "~" if estimated else ""
+    if num <= 0.0:
+        return f"{prefix}$0.00"
+    if num < 0.01:
+        return f"{prefix}${num:.4f}"
+    if num < 1.0:
+        return f"{prefix}${num:.3f}"
+    return f"{prefix}${num:.2f}"
+
+
+def format_tokens_short(n: int | float) -> str:
+    """Format a token count compactly (e.g. '42.3K', '1.24M', '12.5M')."""
+    val = float(n or 0.0)
+    if val >= 10_000_000:
+        return f"{val / 1_000_000:.1f}M"
+    if val >= 1_000_000:
+        return f"{val / 1_000_000:.2f}M"
+    if val >= 100_000:
+        return f"{val / 1_000:.0f}K"
+    if val >= 1_000:
+        return f"{val / 1_000:.1f}K"
+    return str(int(round(val)))
+
+
+def _format_single_cost_model(key: str) -> str:
+    clean = key.strip().lower()
+    if clean in _COST_MODEL_DISPLAY_NAMES:
+        return _COST_MODEL_DISPLAY_NAMES[clean]
+    if not clean:
+        return "Unknown"
+    parts = clean.split("-")
+    out: list[str] = []
+    i = 0
+    while i < len(parts):
+        tok = parts[i]
+        if tok.isdigit() and i + 1 < len(parts) and parts[i + 1].isdigit():
+            out.append(f"{tok}.{parts[i + 1]}")
+            i += 2
+            continue
+        out.append(tok.upper() if tok in ("gpt", "api") else tok.capitalize())
+        i += 1
+    return " ".join(out)
+
+
+def format_cost_model_name(model_key: str | None) -> str:
+    """Format canonical cost model keys (including `a+b` pairs) for Telegram display."""
+    raw = str(model_key or "").strip()
+    if not raw:
+        return "Unknown"
+    if "+" in raw:
+        return " + ".join(_format_single_cost_model(part) for part in raw.split("+") if part.strip())
+    return _format_single_cost_model(raw)
+
+
+def _plural_turns(n: int) -> str:
+    return "1 turn" if n == 1 else f"{n} turns"
+
+
+def format_turn_spend_inline(turn: dict[str, Any]) -> str:
+    """Format a single turn's spend record into one compact human-readable line."""
+    estimated = bool(turn.get("estimated"))
+    tot_usd = turn.get("total_usd")
+    min_usd = turn.get("min_usd")
+    max_usd = turn.get("max_usd")
+    if tot_usd is None:
+        usd_str = "n/a"
+    else:
+        usd_str = format_usd(float(tot_usd), estimated=estimated)
+        if (
+            estimated
+            and min_usd is not None
+            and max_usd is not None
+            and float(max_usd) > float(min_usd) + 1e-6
+        ):
+            usd_str = f"{usd_str} ({format_usd(float(min_usd))}–{format_usd(float(max_usd))})"
+
+    meta_parts: list[str] = []
+    tot_tok = turn.get("total_tokens")
+    if tot_tok is not None:
+        meta_parts.append(f"{format_tokens_short(tot_tok)} tok")
+    dur = turn.get("duration_s")
+    if dur is not None:
+        meta_parts.append(format_duration_str(float(dur)))
+
+    by_model = turn.get("by_model")
+    if isinstance(by_model, list) and len(by_model) > 1:
+        split = " + ".join(
+            f"{format_cost_model_name(m.get('model'))} {format_usd(float(m.get('total_usd') or 0.0))}"
+            for m in by_model
+            if isinstance(m, dict)
+        )
+        prefix = " · ".join(meta_parts)
+        return f"{usd_str} ({prefix} — {split})" if prefix else f"{usd_str} ({split})"
+
+    if isinstance(by_model, list) and len(by_model) == 1 and isinstance(by_model[0], dict):
+        meta_parts.append(format_cost_model_name(by_model[0].get("model")))
+    else:
+        fallback_m = turn.get("pricing_model") or turn.get("model")
+        if fallback_m:
+            meta_parts.append(format_cost_model_name(str(fallback_m)))
+
+    if not meta_parts:
+        return usd_str
+    return f"{usd_str} ({' · '.join(meta_parts)})"
+
+
+def format_cost_html(
+    *,
+    title: str,
+    summary: dict[str, Any],
+    topic_label: str,
+    session_summary: dict[str, Any] | None = None,
+    last_turn: dict[str, Any] | None = None,
+    show_by_topic: bool = True,
+) -> str:
+    """Render a Telegram HTML report for `/cost` with consistent window scope."""
+    lines = [f"<b>💰 Estimated API Cost — {html.escape(title)}</b>"]
+    turns = int(summary.get("turns") or 0)
+    if turns == 0:
+        lines.append("\n<i>No tracked turns in this window yet.</i>")
+    else:
+        est = bool(summary.get("any_estimated"))
+        tot_usd = float(summary.get("total_usd") or 0.0)
+        min_usd = float(summary.get("min_usd") or 0.0)
+        max_usd = float(summary.get("max_usd") or 0.0)
+        tok_str = format_tokens_short(summary.get("total_tokens") or 0)
+        range_suffix = (
+            f" (range {format_usd(min_usd)}–{format_usd(max_usd)})"
+            if est and max_usd > min_usd + 1e-6
+            else ""
+        )
+        lines.append(
+            f"\n<b>Total:</b> {format_usd(tot_usd, estimated=est)} "
+            f"({_plural_turns(turns)} · {tok_str} tok){range_suffix}"
+        )
+        in_usd = format_usd(float(summary.get("input_usd") or 0.0))
+        cache_usd = format_usd(float(summary.get("cache_read_usd") or 0.0))
+        out_usd = format_usd(float(summary.get("output_usd") or 0.0))
+        think_val = float(summary.get("thinking_usd") or 0.0)
+        think_suffix = f" ({format_usd(think_val)} think)" if think_val > 0 else ""
+        lines.append(
+            f"  • <b>Breakdown:</b> {in_usd} in · {cache_usd} cache · {out_usd} out{think_suffix}"
+        )
+
+        by_topic = summary.get("by_topic") or []
+        if show_by_topic and by_topic:
+            lines.append("\n<b>By topic</b>")
+            for entry in by_topic[:8]:
+                t_lbl = html.escape(str(entry.get("label") or f"Topic {entry.get('thread_id')}"))
+                t_usd = format_usd(
+                    float(entry.get("total_usd") or 0.0),
+                    estimated=bool(entry.get("any_estimated")),
+                )
+                t_turns = int(entry.get("turns") or 0)
+                lines.append(f"  • <b>{t_lbl}:</b> {t_usd} ({_plural_turns(t_turns)})")
+
+        by_model = summary.get("by_model") or []
+        if by_model:
+            lines.append("\n<b>By model</b>")
+            for entry in by_model:
+                m_lbl = html.escape(format_cost_model_name(entry.get("model")))
+                m_est = bool(entry.get("any_estimated"))
+                m_usd = float(entry.get("total_usd") or 0.0)
+                m_min = float(entry.get("min_usd") or 0.0)
+                m_max = float(entry.get("max_usd") or 0.0)
+                m_turns = int(entry.get("turns") or 0)
+                m_tok = format_tokens_short(entry.get("total_tokens") or 0)
+                m_range = (
+                    f", range {format_usd(m_min)}–{format_usd(m_max)}"
+                    if m_est and m_max > m_min + 1e-6
+                    else ""
+                )
+                lines.append(
+                    f"  • <b>{m_lbl}:</b> {format_usd(m_usd, estimated=m_est)} "
+                    f"({_plural_turns(m_turns)} · {m_tok} tok{m_range})"
+                )
+
+    has_session = bool(session_summary and int(session_summary.get("turns") or 0) > 0)
+    if has_session or last_turn is not None:
+        lines.append(f"\n<b>💬 This topic ({html.escape(topic_label)})</b>")
+        if has_session and session_summary is not None:
+            s_turns = int(session_summary.get("turns") or 0)
+            s_usd = format_usd(
+                float(session_summary.get("total_usd") or 0.0),
+                estimated=bool(session_summary.get("any_estimated")),
+            )
+            s_tok = format_tokens_short(session_summary.get("total_tokens") or 0)
+            lines.append(
+                f"  • <b>Session:</b> {s_usd} ({_plural_turns(s_turns)} · {s_tok} tok)"
+            )
+        if last_turn is not None:
+            lines.append(
+                f"  • <b>Last turn:</b> {html.escape(format_turn_spend_inline(last_turn))}"
+            )
+
+    lines.append("\n<i>Views: /cost 24h · /cost 7d · /cost 30d · /cost topic · /cost all</i>")
     return "\n".join(lines)
 
 

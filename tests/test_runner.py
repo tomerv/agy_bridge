@@ -817,6 +817,129 @@ print(json.dumps({"event": "result", "result": {"status": "SUCCESS", "duration_s
             self.assertAlmostEqual(done_evs[0]["cost_usd"], expected_usd, places=6)
             self.assertEqual(done_evs[0]["cost_breakdown"]["thinking_usd"], round(150 * 7.5 / 1e6, 6))
 
+    def test_transcript_per_model_costing_and_fallbacks(self) -> None:
+        from agy_bridge.agy.pricing import (
+            compute_turn_cost_from_models,
+            read_transcript_model_usage,
+            resolve_transcript_model,
+            snapshot_transcript_offset,
+        )
+
+        neon_spec = {
+            "model": "gemini-pro-orchestrator-neon",
+            "orchestrator": {
+                "planner": "Gemini 4 Neon (Medium)",
+                "executor": "Gemini 4 Hydrogen (Medium)",
+            },
+        }
+        opus_spec = {
+            "model": "gemini-pro-orchestrator-neon",
+            "orchestrator": {
+                "planner": "Claude Opus 5.5 (High)",
+                "executor": "Claude Sonnet 5.5 (Medium)",
+            },
+        }
+        self.assertEqual(resolve_transcript_model("gemini-pro-orchestrator-neon", neon_spec), "Gemini 4 Neon (Medium)")
+        self.assertEqual(resolve_transcript_model("gemini-flash-worker-agy", neon_spec), "Gemini 4 Hydrogen (Medium)")
+        self.assertEqual(resolve_transcript_model("gemini-pro-orchestrator-neon", None), "gemini-4-neon")
+        self.assertEqual(resolve_transcript_model("gemini-flash-worker-agy", None), "gemini-4-hydrogen")
+        self.assertEqual(resolve_transcript_model("claude-opus-5-5-high", opus_spec), "claude-opus-5-5-high")
+        self.assertEqual(resolve_transcript_model(None, neon_spec, fallback_model="gemini-helium-low"), "gemini-helium-low")
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            brain = root / "brain"
+            missing_cache = root / "missing.json"
+
+            # Missing transcript returns None and offset 0
+            self.assertEqual(snapshot_transcript_offset(brain, "conv-none"), 0)
+            self.assertIsNone(read_transcript_model_usage(brain, "conv-none", cache_path=missing_cache))
+
+            # Plan-only Orchestrator turn (100% Neon, no worker) + CHECKPOINT model=None inheritance
+            cid_plan = "conv-plan-only"
+            tp_plan = brain / cid_plan / ".system_generated" / "logs" / "transcript.jsonl"
+            tp_plan.parent.mkdir(parents=True)
+            tp_plan.write_text(
+                json.dumps({"type": "PLANNER_RESPONSE", "model": "gemini-pro-orchestrator-neon", "input_tokens": 1000, "cache_read_tokens": 0, "output_tokens": 100}) + "\n",
+                encoding="utf-8",
+            )
+            off = snapshot_transcript_offset(brain, cid_plan)
+            with tp_plan.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps({"type": "PLANNER_RESPONSE", "model": "gemini-pro-orchestrator-neon", "input_tokens": 10000, "cache_read_tokens": 20000, "output_tokens": 2000}) + "\n")
+                fh.write(json.dumps({"type": "CHECKPOINT", "model": None, "input_tokens": 5000, "cache_read_tokens": 10000, "output_tokens": 1000}) + "\n")
+            pm_plan = read_transcript_model_usage(brain, cid_plan, start_offset=off, model_spec=neon_spec, cache_path=missing_cache)
+            assert pm_plan is not None
+            self.assertEqual(len(pm_plan), 1)
+            self.assertEqual(pm_plan[0]["model"], "gemini-4-neon")
+            self.assertEqual(pm_plan[0]["steps"], 2)
+            self.assertEqual(pm_plan[0]["input"], 15000)
+            self.assertEqual(pm_plan[0]["cache_read"], 30000)
+            self.assertEqual(pm_plan[0]["output"], 3000)
+            c_plan = compute_turn_cost_from_models(pm_plan, turn_thinking_tokens=1000, cache_path=missing_cache)
+            assert c_plan is not None
+            self.assertFalse(c_plan["estimated"])
+            self.assertEqual(c_plan["source"], "transcript")
+            self.assertEqual(c_plan["pricing_model"], "gemini-4-neon")
+            exp_plan = (15000 * 3.0 + 30000 * 0.15 + 3000 * 15.0) / 1e6
+            self.assertAlmostEqual(c_plan["total_usd"], exp_plan, places=6)
+            self.assertAlmostEqual(c_plan["thinking_usd"], 1000 * 15.0 / 1e6, places=6)
+
+            # Plan + execute Neon + Hydrogen turn
+            cid_mix = "conv-mix"
+            tp_mix = brain / cid_mix / ".system_generated" / "logs" / "transcript.jsonl"
+            tp_mix.parent.mkdir(parents=True)
+            tp_mix.write_text(
+                "\n".join(
+                    [
+                        json.dumps({"type": "PLANNER_RESPONSE", "model": "gemini-pro-orchestrator-neon", "input_tokens": 10000, "cache_read_tokens": 100000, "output_tokens": 2000}),
+                        json.dumps({"type": "PLANNER_RESPONSE", "model": "gemini-flash-worker-agy", "input_tokens": 40000, "cache_read_tokens": 200000, "output_tokens": 8000}),
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            pm_mix = read_transcript_model_usage(brain, cid_mix, model_spec=neon_spec, cache_path=missing_cache)
+            assert pm_mix is not None
+            c_mix = compute_turn_cost_from_models(pm_mix, turn_thinking_tokens=5000, cache_path=missing_cache)
+            assert c_mix is not None
+            self.assertFalse(c_mix["estimated"])
+            self.assertEqual(c_mix["pricing_model"], "gemini-4-neon+gemini-4-hydrogen")
+            neon_usd = (10000 * 3.0 + 100000 * 0.15 + 2000 * 15.0) / 1e6
+            hyd_usd = (40000 * 1.5 + 200000 * 0.075 + 8000 * 7.5) / 1e6
+            self.assertAlmostEqual(c_mix["total_usd"], neon_usd + hyd_usd, places=6)
+            # Proportional thinking allocation: 1000 to neon, 4000 to hydrogen
+            self.assertAlmostEqual(c_mix["thinking_usd"], (1000 * 15.0 + 4000 * 7.5) / 1e6, places=6)
+
+            # Opus + Sonnet transcript
+            cid_opus = "conv-opus"
+            tp_opus = brain / cid_opus / ".system_generated" / "logs" / "transcript.jsonl"
+            tp_opus.parent.mkdir(parents=True)
+            tp_opus.write_text(
+                "\n".join(
+                    [
+                        json.dumps({"type": "PLANNER_RESPONSE", "model": "claude-opus-5-5-high", "input_tokens": 10000, "cache_read_tokens": 0, "output_tokens": 1000}),
+                        json.dumps({"type": "PLANNER_RESPONSE", "model": "claude-sonnet-5-5-medium", "input_tokens": 20000, "cache_read_tokens": 0, "output_tokens": 2000}),
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            pm_opus = read_transcript_model_usage(brain, cid_opus, model_spec=opus_spec, cache_path=missing_cache)
+            assert pm_opus is not None
+            c_opus = compute_turn_cost_from_models(pm_opus, cache_path=missing_cache)
+            assert c_opus is not None
+            self.assertEqual(c_opus["pricing_model"], "claude-opus-5-5+claude-sonnet-5-5")
+            exp_opus = (10000 * 4.0 + 1000 * 20.0 + 20000 * 2.0 + 2000 * 10.0) / 1e6
+            self.assertAlmostEqual(c_opus["total_usd"], exp_opus, places=6)
+
+            # Unknown model pricing returns None so caller falls back
+            self.assertIsNone(
+                compute_turn_cost_from_models(
+                    [{"model": "mystery-model-99", "steps": 1, "input": 100, "cache_read": 0, "output": 10, "total": 110}],
+                    cache_path=missing_cache,
+                )
+            )
+
 
 async def _async_append(lst: list[str], val: str) -> None:
     lst.append(val)

@@ -18,7 +18,13 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
-from agy_bridge.agy.pricing import compute_token_cost, extract_token_usage
+from agy_bridge.agy.pricing import (
+    compute_token_cost,
+    compute_turn_cost_from_models,
+    extract_token_usage,
+    read_transcript_model_usage,
+    snapshot_transcript_offset,
+)
 from agy_bridge.core.trace import TraceLogger, preview_text
 from agy_bridge.telegram.formatters import AcpStatusInfo
 
@@ -849,6 +855,7 @@ class AgyRunner:
                 extra_args=self.extra_args,
                 sock_path=self.sock_path,
                 idle_timeout=acp_idle_timeout,
+                brain_dir=self.brain_dir,
                 trace=self._trace,
             )
 
@@ -1118,6 +1125,11 @@ class AgyRunner:
                 cmd.extend(["--settings", json.dumps({"orchestrator": orch})])
         cmd.extend(self.extra_args)
 
+        transcript_offset = (
+            snapshot_transcript_offset(self.brain_dir, conversation_id)
+            if conversation_id
+            else 0
+        )
         env = _build_child_env(thread_id, workspace_dir, self.sock_path)
         proc = await asyncio.create_subprocess_exec(
             *cmd,
@@ -1375,6 +1387,42 @@ class AgyRunner:
                 pass
             await stderr_task
             exit_code = await proc.wait()
+
+        per_model = (
+            read_transcript_model_usage(
+                self.brain_dir,
+                resolved_conv_id,
+                start_offset=transcript_offset,
+                model_spec=model_spec,
+                fallback_model=active_model,
+            )
+            if resolved_conv_id
+            else None
+        )
+        transcript_cost = (
+            compute_turn_cost_from_models(
+                per_model,
+                turn_thinking_tokens=(token_usage or {}).get("thinking"),
+            )
+            if per_model
+            else None
+        )
+        if transcript_cost is not None:
+            cost_usd = transcript_cost
+        if token_usage is None and per_model:
+            sum_in = sum(m["input"] for m in per_model)
+            sum_cache = sum(m["cache_read"] for m in per_model)
+            sum_out = sum(m["output"] for m in per_model)
+            sum_tot = sum(m["total"] for m in per_model)
+            token_usage = {
+                "input": sum_in,
+                "cache_read": sum_cache,
+                "output": sum_out,
+                "thinking": None,
+                "total": sum_tot,
+            }
+            if total_tokens is None:
+                total_tokens = sum_tot
 
         final_text = tracker.final_text(fallback=result_text)
 

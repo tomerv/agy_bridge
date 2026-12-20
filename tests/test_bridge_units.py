@@ -1880,6 +1880,144 @@ class DeliverFinalMessageTest(unittest.IsolatedAsyncioTestCase):
 
         self.assertIn("<b>Updates:</b> every 4h (last 2m ago: up to date)", sent_html[0])
 
+    async def test_cmd_cost_status_usage_and_run_turn_persistence(self) -> None:
+        from agy_bridge.agy.runner import AgyTurnResult
+        from agy_bridge.telegram.formatters import AcpStatusInfo
+
+        self.bridge._ensure_topic_provisioned(42, label="News")
+        self.bridge.store.set_conversation_id(42, "conv-42")
+        now_ts = time.time()
+        self.bridge.store.record_turn_cost(
+            thread_id=42,
+            conversation_id="conv-42",
+            kind="prompt",
+            model="gemini-pro-orchestrator-neon",
+            status="SUCCESS",
+            duration_s=30.0,
+            total_tokens=200_000,
+            token_usage={"input": 20_000, "cache_read": 175_000, "output": 5_000, "thinking": 2_000, "total": 200_000},
+            cost_usd={
+                "pricing_model": "gemini-4-neon+gemini-4-hydrogen",
+                "input_usd": 0.045,
+                "cache_read_usd": 0.02,
+                "output_usd": 0.055,
+                "thinking_usd": 0.02,
+                "total_usd": 0.12,
+                "estimated": False,
+                "by_model": [
+                    {"model": "gemini-4-neon", "steps": 1, "input": 10_000, "cache_read": 75_000, "output": 2_000, "total": 87_000, "input_usd": 0.03, "cache_read_usd": 0.01125, "output_usd": 0.03, "total_usd": 0.07125},
+                    {"model": "gemini-4-hydrogen", "steps": 1, "input": 10_000, "cache_read": 100_000, "output": 3_000, "total": 113_000, "input_usd": 0.015, "cache_read_usd": 0.00875, "output_usd": 0.025, "total_usd": 0.04875},
+                ],
+            },
+            finished_at=now_ts - 60,
+        )
+        # Older turn outside 24h but inside 7d
+        self.bridge.store.record_turn_cost(
+            thread_id=1,
+            conversation_id="conv-1",
+            kind="prompt",
+            model="gemini-helium-low",
+            status="SUCCESS",
+            duration_s=5.0,
+            total_tokens=10_000,
+            token_usage={"input": 8_000, "cache_read": 0, "output": 2_000, "thinking": 0, "total": 10_000},
+            cost_usd={"pricing_model": "gemini-helium", "input_usd": 0.012, "cache_read_usd": 0.0, "output_usd": 0.015, "thinking_usd": 0.0, "total_usd": 0.027, "estimated": False},
+            finished_at=now_ts - 3 * 86400,
+        )
+
+        sent_html: list[str] = []
+
+        async def _capture_html(tid: int, text: str, **kwargs: object) -> None:
+            sent_html.append(text)
+
+        with mock.patch.object(self.bridge, "_send_html", side_effect=_capture_html):
+            await self.bridge._cmd_cost(42, "")
+            await self.bridge._cmd_cost(42, "7d")
+            await self.bridge._cmd_cost(42, "30d")
+            await self.bridge._cmd_cost(42, "topic")
+            await self.bridge._cmd_cost(42, "all")
+            await self.bridge._cmd_cost(42, "bogus")
+
+        self.assertIn("Past 24h", sent_html[0])
+        self.assertIn("$0.120 (1 turn", sent_html[0])
+        self.assertIn("• <b>Session:</b> $0.120", sent_html[0])
+        self.assertIn("• <b>Last turn:</b> $0.120", sent_html[0])
+        self.assertIn("Past 7d", sent_html[1])
+        self.assertIn("$0.147 (2 turns", sent_html[1])
+        self.assertIn("Past 30d", sent_html[2])
+        self.assertIn("Topic: News", sent_html[3])
+        self.assertNotIn("<b>By topic</b>", sent_html[3])
+        self.assertIn("All Time", sent_html[4])
+        self.assertIn("Usage: <code>/cost [24h|7d|30d|topic|all]</code>", sent_html[5])
+
+        # /status includes 1-line Spend summary
+        sent_html.clear()
+        with (
+            mock.patch.object(self.bridge.runner, "get_cached_agy_version", new=mock.AsyncMock(return_value="1.6.1")),
+            mock.patch.object(self.bridge.runner, "get_acp_status", return_value=AcpStatusInfo(enabled=True, running=False)),
+            mock.patch.object(self.bridge, "_send_html", side_effect=_capture_html),
+        ):
+            await self.bridge._cmd_status(42)
+        self.assertIn("• <b>Spend:</b> session $0.120 (1 turn) · last $0.120", sent_html[0])
+
+        # /usage includes compact Bridge spend footer
+        sent_html.clear()
+        with (
+            mock.patch.object(
+                self.bridge.runner,
+                "get_usage",
+                new=mock.AsyncMock(return_value={"groups": [{"name": "Gemini Models", "five_hour_pct": 80.0, "weekly_pct": 70.0}]}),
+            ),
+            mock.patch.object(self.bridge, "_send_html", side_effect=_capture_html),
+            mock.patch("agy_bridge.telegram.commands.send_message_safe", new=mock.AsyncMock(return_value=None)),
+        ):
+            await self.bridge._cmd_usage(42)
+        self.assertIn("Bridge spend:</b> 24h $0.120 · 7d $0.147", sent_html[0])
+
+        # _run_turn persists completed turn cost into SessionStore
+        fake_res = AgyTurnResult(
+            conversation_id="conv-42",
+            final_text="ok",
+            status="SUCCESS",
+            duration_seconds=4.2,
+            total_tokens=5000,
+            error=None,
+            cancelled=False,
+            exit_code=0,
+            model="gemini-helium-low",
+            token_usage={"input": 4000, "cache_read": 0, "output": 1000, "thinking": 200, "total": 5000},
+            cost_usd={
+                "pricing_model": "gemini-helium",
+                "input_usd": 0.006,
+                "cache_read_usd": 0.0,
+                "output_usd": 0.0075,
+                "thinking_usd": 0.0015,
+                "total_usd": 0.0135,
+                "estimated": False,
+                "by_model": [{"model": "gemini-helium", "steps": 1, "input": 4000, "cache_read": 0, "output": 1000, "total": 5000, "input_usd": 0.006, "cache_read_usd": 0.0, "output_usd": 0.0075, "total_usd": 0.0135}],
+            },
+        )
+        self.bridge.store.set_topic_model(
+            42, {"model": "gemini-helium-low", "label": "Gemini Helium Low"}
+        )
+        with (
+            mock.patch.object(self.bridge.runner, "run_turn", new=mock.AsyncMock(return_value=fake_res)),
+            mock.patch.object(self.bridge, "_deliver_final_message", new=mock.AsyncMock()),
+            mock.patch("agy_bridge.core.app._TurnStatusUpdater.on_progress", new=mock.AsyncMock()),
+            mock.patch("agy_bridge.core.app._TurnStatusUpdater.stop", new=mock.AsyncMock()),
+        ):
+            await self.bridge._execute_agy_turn(
+                self.bridge._get_topic_state(42),
+                "hi",
+                "🧠 Thinking...",
+                "(empty)",
+                False,
+            )
+        latest = self.bridge.store.get_latest_turn_cost(thread_id=42)
+        assert latest is not None
+        self.assertAlmostEqual(latest["total_usd"], 0.0135, places=6)
+        self.assertEqual(latest["total_tokens"], 5000)
+
 
 class CollectDiskUsageTest(unittest.TestCase):
     def test_filters_dedupes_sorts_and_handles_errors(self) -> None:

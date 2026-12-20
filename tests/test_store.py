@@ -498,6 +498,104 @@ class StoreTest(unittest.TestCase):
             finally:
                 store.close()
 
+    def test_turn_costs_record_summarize_and_latest(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            store = SessionStore(Path(td) / "sessions.db")
+            try:
+                store.upsert_topic(1, "/ws/general", label="General")
+                store.upsert_topic(42, "/ws/news", label="News")
+
+                # Completely empty call is skipped
+                self.assertIsNone(
+                    store.record_turn_cost(
+                        thread_id=1,
+                        conversation_id="c1",
+                        kind="prompt",
+                        model="gemini-4-neon",
+                        status="CANCELLED",
+                        duration_s=1.0,
+                        total_tokens=None,
+                        token_usage=None,
+                        cost_usd=None,
+                    )
+                )
+
+                # Multi-model exact Orchestrator row (recent, topic 1, session c1)
+                store.record_turn_cost(
+                    thread_id=1,
+                    conversation_id="c1",
+                    kind="prompt",
+                    model="gemini-pro-orchestrator-neon",
+                    status="SUCCESS",
+                    duration_s=12.5,
+                    total_tokens=300_000,
+                    token_usage={"input": 30_000, "cache_read": 260_000, "output": 10_000, "thinking": 4_000, "total": 300_000},
+                    cost_usd={
+                        "pricing_model": "gemini-4-neon+gemini-4-hydrogen",
+                        "input_usd": 0.06,
+                        "cache_read_usd": 0.02,
+                        "output_usd": 0.09,
+                        "thinking_usd": 0.04,
+                        "total_usd": 0.17,
+                        "estimated": False,
+                        "by_model": [
+                            {"model": "gemini-4-neon", "steps": 1, "input": 10_000, "cache_read": 100_000, "output": 2_000, "total": 112_000, "input_usd": 0.03, "cache_read_usd": 0.015, "output_usd": 0.03, "total_usd": 0.075},
+                            {"model": "gemini-4-hydrogen", "steps": 2, "input": 20_000, "cache_read": 160_000, "output": 8_000, "total": 188_000, "input_usd": 0.03, "cache_read_usd": 0.005, "output_usd": 0.06, "total_usd": 0.095},
+                        ],
+                    },
+                    finished_at=10_000.0,
+                )
+                # Older fallback estimated row (outside 24h window if since_ts=9_000, topic 42)
+                store.record_turn_cost(
+                    thread_id=42,
+                    conversation_id="c2",
+                    kind="prompt",
+                    model="gemini-pro-orchestrator-neon",
+                    status="SUCCESS",
+                    duration_s=5.0,
+                    total_tokens=100_000,
+                    token_usage={"input": 50_000, "cache_read": 40_000, "output": 10_000, "thinking": 0, "total": 100_000},
+                    cost_usd={
+                        "pricing_model": "gemini-4-neon+gemini-4-hydrogen",
+                        "input_usd": 0.10,
+                        "cache_read_usd": 0.005,
+                        "output_usd": 0.10,
+                        "thinking_usd": 0.0,
+                        "total_usd": 0.205,
+                        "min_usd": 0.15,
+                        "max_usd": 0.26,
+                        "estimated": True,
+                    },
+                    finished_at=5_000.0,
+                )
+
+                recent = store.summarize_costs(since_ts=9_000.0)
+                self.assertEqual(recent["turns"], 1)
+                self.assertFalse(recent["any_estimated"])
+                self.assertAlmostEqual(recent["total_usd"], 0.17, places=6)
+                self.assertEqual([m["model"] for m in recent["by_model"]], ["gemini-4-hydrogen", "gemini-4-neon"])
+                self.assertEqual([t["label"] for t in recent["by_topic"]], ["General"])
+
+                all_sum = store.summarize_costs()
+                self.assertEqual(all_sum["turns"], 2)
+                self.assertTrue(all_sum["any_estimated"])
+                self.assertAlmostEqual(all_sum["total_usd"], 0.375, places=6)
+                self.assertAlmostEqual(all_sum["min_usd"], 0.32, places=6)
+                self.assertAlmostEqual(all_sum["max_usd"], 0.43, places=6)
+                self.assertEqual([t["label"] for t in all_sum["by_topic"]], ["News", "General"])
+
+                sess = store.summarize_costs(thread_id=1, conversation_id="c1")
+                self.assertEqual(sess["turns"], 1)
+                self.assertAlmostEqual(sess["total_usd"], 0.17, places=6)
+
+                latest_t1 = store.get_latest_turn_cost(thread_id=1)
+                assert latest_t1 is not None
+                self.assertFalse(latest_t1["estimated"])
+                self.assertEqual(len(latest_t1["by_model"]), 2)
+                self.assertIsNone(store.get_latest_turn_cost(thread_id=999))
+            finally:
+                store.close()
+
 
 if __name__ == "__main__":
     unittest.main()

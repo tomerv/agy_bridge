@@ -13,7 +13,14 @@ from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
 
-from agy_bridge.agy.pricing import compute_token_cost, extract_token_usage
+from agy_bridge.agy.pricing import (
+    compute_token_cost,
+    compute_turn_cost_from_models,
+    extract_token_usage,
+    read_transcript_model_usage,
+    snapshot_transcript_offset,
+    transcript_path_for,
+)
 from agy_bridge.agy.runner import (
     STREAM_BUFFER_LIMIT,
     AgyTurnResult,
@@ -74,12 +81,14 @@ class AcpClient:
         extra_args: list[str] | None = None,
         sock_path: Path | None = None,
         idle_timeout: float = 0.0,
+        brain_dir: Path | None = None,
         trace: TraceLogger | None = None,
     ) -> None:
         self.agy_bin = agy_bin
         self.extra_args = list(extra_args or [])
         self.sock_path = sock_path
         self.idle_timeout = max(0.0, float(idle_timeout))
+        self.brain_dir = Path(brain_dir) if brain_dir is not None else None
         self._trace = trace
 
         self._proc: asyncio.subprocess.Process | None = None
@@ -724,6 +733,7 @@ class AcpClient:
                 prompt_len=len(prompt),
                 thinking_status=thinking_status,
             )
+            transcript_offset = snapshot_transcript_offset(self.brain_dir, session_id)
             turn_started_at = time.monotonic()
             prompt_task = asyncio.create_task(
                 self._request(
@@ -957,9 +967,53 @@ class AcpClient:
                     pass
             active_model = desired_model or self._sessions.get(session_id, {}).get("model_id")
             token_usage = extract_token_usage(usage)
-            cost_usd = compute_token_cost(
-                active_model, usage, model_spec=model_spec
+            per_model = read_transcript_model_usage(
+                self.brain_dir,
+                session_id,
+                start_offset=transcript_offset,
+                model_spec=model_spec,
+                fallback_model=active_model,
             )
+            if (
+                total_tokens is not None
+                and (per_model is None or sum(m["total"] for m in per_model) < total_tokens)
+            ):
+                tpath = transcript_path_for(self.brain_dir, session_id)
+                if tpath is not None and tpath.is_file():
+                    await asyncio.sleep(0.05)
+                    per_model = read_transcript_model_usage(
+                        self.brain_dir,
+                        session_id,
+                        start_offset=transcript_offset,
+                        model_spec=model_spec,
+                        fallback_model=active_model,
+                    )
+            cost_usd = (
+                compute_turn_cost_from_models(
+                    per_model,
+                    turn_thinking_tokens=(token_usage or {}).get("thinking"),
+                )
+                if per_model
+                else None
+            )
+            if cost_usd is None:
+                cost_usd = compute_token_cost(
+                    active_model, usage, model_spec=model_spec
+                )
+            if token_usage is None and per_model:
+                sum_in = sum(m["input"] for m in per_model)
+                sum_cache = sum(m["cache_read"] for m in per_model)
+                sum_out = sum(m["output"] for m in per_model)
+                sum_tot = sum(m["total"] for m in per_model)
+                token_usage = {
+                    "input": sum_in,
+                    "cache_read": sum_cache,
+                    "output": sum_out,
+                    "thinking": None,
+                    "total": sum_tot,
+                }
+                if total_tokens is None:
+                    total_tokens = sum_tot
 
             final_text = tracker.final_text()
             inline_err = extract_inline_runtime_error(

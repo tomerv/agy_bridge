@@ -125,6 +125,35 @@ class SessionStore:
                 created_at REAL NOT NULL,
                 updated_at REAL NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS turn_costs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                thread_id INTEGER NOT NULL,
+                conversation_id TEXT,
+                kind TEXT NOT NULL,
+                model TEXT,
+                pricing_model TEXT,
+                status TEXT NOT NULL,
+                duration_s REAL,
+                input_tokens INTEGER,
+                cache_read_tokens INTEGER,
+                output_tokens INTEGER,
+                thinking_tokens INTEGER,
+                total_tokens INTEGER,
+                input_usd REAL,
+                cache_read_usd REAL,
+                output_usd REAL,
+                thinking_usd REAL,
+                total_usd REAL,
+                min_usd REAL,
+                max_usd REAL,
+                estimated INTEGER NOT NULL DEFAULT 0,
+                by_model_json TEXT,
+                finished_at REAL NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_turn_costs_finished ON turn_costs (finished_at);
+            CREATE INDEX IF NOT EXISTS idx_turn_costs_thread_finished ON turn_costs (thread_id, finished_at);
+            CREATE INDEX IF NOT EXISTS idx_turn_costs_conv ON turn_costs (conversation_id);
             """
         )
         cols = {
@@ -1071,3 +1100,375 @@ class SessionStore:
                 "SELECT * FROM quota_holds ORDER BY reset_at ASC, thread_id ASC"
             ).fetchall()
             return [self._row_to_quota_hold(r) for r in rows]
+
+    @staticmethod
+    def _parse_by_model_json(raw: Any) -> list[dict[str, Any]] | None:
+        if not raw:
+            return None
+        try:
+            parsed = json.loads(str(raw))
+        except (TypeError, ValueError):
+            return None
+        if isinstance(parsed, list) and all(isinstance(item, dict) for item in parsed):
+            return parsed or None
+        return None
+
+    @staticmethod
+    def _opt_int(val: Any) -> int | None:
+        if isinstance(val, bool) or val is None:
+            return None
+        try:
+            return int(val)
+        except (TypeError, ValueError):
+            return None
+
+    @staticmethod
+    def _opt_float(val: Any) -> float | None:
+        if isinstance(val, bool) or val is None:
+            return None
+        try:
+            return float(val)
+        except (TypeError, ValueError):
+            return None
+
+    def record_turn_cost(
+        self,
+        *,
+        thread_id: int,
+        conversation_id: str | None,
+        kind: str,
+        model: str | None,
+        status: str,
+        duration_s: float | None,
+        total_tokens: int | None,
+        token_usage: dict[str, Any] | None,
+        cost_usd: dict[str, Any] | None,
+        finished_at: float | None = None,
+    ) -> int | None:
+        """Persist one completed turn's token and USD cost record, returning row ID."""
+        tok_dict = token_usage if isinstance(token_usage, dict) else {}
+        cost_dict = cost_usd if isinstance(cost_usd, dict) else {}
+        if total_tokens is None and not tok_dict and not cost_dict:
+            return None
+
+        in_tok = self._opt_int(tok_dict.get("input"))
+        cache_tok = self._opt_int(tok_dict.get("cache_read"))
+        out_tok = self._opt_int(tok_dict.get("output"))
+        think_tok = self._opt_int(tok_dict.get("thinking"))
+        tot_tok = self._opt_int(tok_dict.get("total"))
+        if tot_tok is None:
+            tot_tok = self._opt_int(total_tokens)
+
+        pricing_model = (
+            str(cost_dict["pricing_model"])
+            if cost_dict.get("pricing_model") is not None
+            else None
+        )
+        in_usd = self._opt_float(cost_dict.get("input_usd"))
+        cache_usd = self._opt_float(cost_dict.get("cache_read_usd"))
+        out_usd = self._opt_float(cost_dict.get("output_usd"))
+        think_usd = self._opt_float(cost_dict.get("thinking_usd"))
+        tot_usd = self._opt_float(cost_dict.get("total_usd"))
+        estimated = bool(cost_dict.get("estimated", False))
+        min_usd = self._opt_float(cost_dict.get("min_usd"))
+        max_usd = self._opt_float(cost_dict.get("max_usd"))
+        if tot_usd is not None:
+            if min_usd is None:
+                min_usd = tot_usd
+            if max_usd is None:
+                max_usd = tot_usd
+        by_model_raw = cost_dict.get("by_model")
+        by_model_json = (
+            json.dumps(by_model_raw, separators=(",", ":"))
+            if isinstance(by_model_raw, list) and by_model_raw
+            else None
+        )
+        ts = time.time() if finished_at is None else float(finished_at)
+        dur = self._opt_float(duration_s)
+
+        with self._lock:
+            cur = self._conn.execute(
+                """
+                INSERT INTO turn_costs (
+                    thread_id, conversation_id, kind, model, pricing_model, status,
+                    duration_s, input_tokens, cache_read_tokens, output_tokens,
+                    thinking_tokens, total_tokens, input_usd, cache_read_usd,
+                    output_usd, thinking_usd, total_usd, min_usd, max_usd,
+                    estimated, by_model_json, finished_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    int(thread_id),
+                    conversation_id,
+                    str(kind),
+                    model,
+                    pricing_model,
+                    str(status),
+                    dur,
+                    in_tok,
+                    cache_tok,
+                    out_tok,
+                    think_tok,
+                    tot_tok,
+                    in_usd,
+                    cache_usd,
+                    out_usd,
+                    think_usd,
+                    tot_usd,
+                    min_usd,
+                    max_usd,
+                    int(estimated),
+                    by_model_json,
+                    ts,
+                ),
+            )
+            self._conn.commit()
+            return int(cur.lastrowid) if cur.lastrowid is not None else None
+
+    def summarize_costs(
+        self,
+        *,
+        since_ts: float | None = None,
+        thread_id: int | None = None,
+        conversation_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Aggregate token and USD costs across matching `turn_costs` rows."""
+        clauses: list[str] = []
+        params: list[Any] = []
+        if since_ts is not None:
+            clauses.append("tc.finished_at >= ?")
+            params.append(float(since_ts))
+        if thread_id is not None:
+            clauses.append("tc.thread_id = ?")
+            params.append(int(thread_id))
+        if conversation_id is not None:
+            clauses.append("tc.conversation_id = ?")
+            params.append(str(conversation_id))
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+
+        sql = f"""
+            SELECT tc.*, t.label AS topic_label
+            FROM turn_costs tc
+            LEFT JOIN topics t ON t.thread_id = tc.thread_id
+            {where_sql}
+            ORDER BY tc.finished_at DESC, tc.id DESC
+        """
+        with self._lock:
+            rows = self._conn.execute(sql, tuple(params)).fetchall()
+
+        turns = 0
+        total_tokens = 0
+        input_tokens = 0
+        cache_read_tokens = 0
+        output_tokens = 0
+        thinking_tokens = 0
+        total_usd = 0.0
+        input_usd = 0.0
+        cache_read_usd = 0.0
+        output_usd = 0.0
+        thinking_usd = 0.0
+        min_usd = 0.0
+        max_usd = 0.0
+        any_estimated = False
+
+        by_topic_map: dict[int, dict[str, Any]] = {}
+        by_model_map: dict[str, dict[str, Any]] = {}
+
+        for row in rows:
+            turns += 1
+            r_tot_tok = int(row["total_tokens"] or 0)
+            r_in_tok = int(row["input_tokens"] or 0)
+            r_cache_tok = int(row["cache_read_tokens"] or 0)
+            r_out_tok = int(row["output_tokens"] or 0)
+            r_think_tok = int(row["thinking_tokens"] or 0)
+            r_tot_usd = float(row["total_usd"] or 0.0)
+            r_in_usd = float(row["input_usd"] or 0.0)
+            r_cache_usd = float(row["cache_read_usd"] or 0.0)
+            r_out_usd = float(row["output_usd"] or 0.0)
+            r_think_usd = float(row["thinking_usd"] or 0.0)
+            r_est = bool(row["estimated"])
+            r_min_usd = float(row["min_usd"]) if r_est and row["min_usd"] is not None else r_tot_usd
+            r_max_usd = float(row["max_usd"]) if r_est and row["max_usd"] is not None else r_tot_usd
+
+            total_tokens += r_tot_tok
+            input_tokens += r_in_tok
+            cache_read_tokens += r_cache_tok
+            output_tokens += r_out_tok
+            thinking_tokens += r_think_tok
+            total_usd += r_tot_usd
+            input_usd += r_in_usd
+            cache_read_usd += r_cache_usd
+            output_usd += r_out_usd
+            thinking_usd += r_think_usd
+            min_usd += r_min_usd
+            max_usd += r_max_usd
+            if r_est:
+                any_estimated = True
+
+            tid = int(row["thread_id"])
+            raw_lbl = str(row["topic_label"] or "").strip()
+            t_label = raw_lbl or ("General" if tid == 1 else f"Topic {tid}")
+            t_entry = by_topic_map.get(tid)
+            if t_entry is None:
+                t_entry = {
+                    "thread_id": tid,
+                    "label": t_label,
+                    "turns": 0,
+                    "total_tokens": 0,
+                    "total_usd": 0.0,
+                    "min_usd": 0.0,
+                    "max_usd": 0.0,
+                    "any_estimated": False,
+                }
+                by_topic_map[tid] = t_entry
+            t_entry["turns"] += 1
+            t_entry["total_tokens"] += r_tot_tok
+            t_entry["total_usd"] += r_tot_usd
+            t_entry["min_usd"] += r_min_usd
+            t_entry["max_usd"] += r_max_usd
+            if r_est:
+                t_entry["any_estimated"] = True
+
+            by_model_list = self._parse_by_model_json(row["by_model_json"])
+            if by_model_list:
+                for m in by_model_list:
+                    m_key = str(m.get("model") or "unknown")
+                    m_in = int(m.get("input") or 0)
+                    m_cache = int(m.get("cache_read") or 0)
+                    m_out = int(m.get("output") or 0)
+                    m_tot = int(m.get("total") or (m_in + m_cache + m_out))
+                    m_usd = float(m.get("total_usd") or 0.0)
+                    m_entry = by_model_map.get(m_key)
+                    if m_entry is None:
+                        m_entry = {
+                            "model": m_key,
+                            "turns": 0,
+                            "input_tokens": 0,
+                            "cache_read_tokens": 0,
+                            "output_tokens": 0,
+                            "total_tokens": 0,
+                            "total_usd": 0.0,
+                            "min_usd": 0.0,
+                            "max_usd": 0.0,
+                            "any_estimated": False,
+                        }
+                        by_model_map[m_key] = m_entry
+                    m_entry["turns"] += 1
+                    m_entry["input_tokens"] += m_in
+                    m_entry["cache_read_tokens"] += m_cache
+                    m_entry["output_tokens"] += m_out
+                    m_entry["total_tokens"] += m_tot
+                    m_entry["total_usd"] += m_usd
+                    m_entry["min_usd"] += m_usd
+                    m_entry["max_usd"] += m_usd
+            else:
+                m_key = str(row["pricing_model"] or row["model"] or "unknown")
+                m_entry = by_model_map.get(m_key)
+                if m_entry is None:
+                    m_entry = {
+                        "model": m_key,
+                        "turns": 0,
+                        "input_tokens": 0,
+                        "cache_read_tokens": 0,
+                        "output_tokens": 0,
+                        "total_tokens": 0,
+                        "total_usd": 0.0,
+                        "min_usd": 0.0,
+                        "max_usd": 0.0,
+                        "any_estimated": False,
+                    }
+                    by_model_map[m_key] = m_entry
+                m_entry["turns"] += 1
+                m_entry["input_tokens"] += r_in_tok
+                m_entry["cache_read_tokens"] += r_cache_tok
+                m_entry["output_tokens"] += r_out_tok
+                m_entry["total_tokens"] += r_tot_tok
+                m_entry["total_usd"] += r_tot_usd
+                m_entry["min_usd"] += r_min_usd
+                m_entry["max_usd"] += r_max_usd
+                if r_est:
+                    m_entry["any_estimated"] = True
+
+        by_topic = sorted(
+            (
+                {
+                    **entry,
+                    "total_usd": round(entry["total_usd"], 6),
+                    "min_usd": round(entry["min_usd"], 6),
+                    "max_usd": round(entry["max_usd"], 6),
+                }
+                for entry in by_topic_map.values()
+            ),
+            key=lambda e: (-e["total_usd"], -e["turns"], e["thread_id"]),
+        )
+        by_model = sorted(
+            (
+                {
+                    **entry,
+                    "total_usd": round(entry["total_usd"], 6),
+                    "min_usd": round(entry["min_usd"], 6),
+                    "max_usd": round(entry["max_usd"], 6),
+                }
+                for entry in by_model_map.values()
+            ),
+            key=lambda e: (-e["total_usd"], -e["total_tokens"], e["model"]),
+        )
+        return {
+            "turns": turns,
+            "total_tokens": total_tokens,
+            "input_tokens": input_tokens,
+            "cache_read_tokens": cache_read_tokens,
+            "output_tokens": output_tokens,
+            "thinking_tokens": thinking_tokens,
+            "total_usd": round(total_usd, 6),
+            "input_usd": round(input_usd, 6),
+            "cache_read_usd": round(cache_read_usd, 6),
+            "output_usd": round(output_usd, 6),
+            "thinking_usd": round(thinking_usd, 6),
+            "min_usd": round(min_usd, 6),
+            "max_usd": round(max_usd, 6),
+            "any_estimated": any_estimated,
+            "by_topic": by_topic,
+            "by_model": by_model,
+        }
+
+    def get_latest_turn_cost(self, thread_id: int | None = None) -> dict[str, Any] | None:
+        """Return the most recent `turn_costs` record (optionally filtered by topic)."""
+        with self._lock:
+            if thread_id is not None:
+                row = self._conn.execute(
+                    "SELECT * FROM turn_costs WHERE thread_id = ? ORDER BY finished_at DESC, id DESC LIMIT 1",
+                    (int(thread_id),),
+                ).fetchone()
+            else:
+                row = self._conn.execute(
+                    "SELECT * FROM turn_costs ORDER BY finished_at DESC, id DESC LIMIT 1"
+                ).fetchone()
+        if row is None:
+            return None
+        return {
+            "id": int(row["id"]),
+            "thread_id": int(row["thread_id"]),
+            "conversation_id": row["conversation_id"],
+            "kind": str(row["kind"]),
+            "model": row["model"],
+            "pricing_model": row["pricing_model"],
+            "status": str(row["status"]),
+            "duration_s": float(row["duration_s"]) if row["duration_s"] is not None else None,
+            "input_tokens": row["input_tokens"],
+            "cache_read_tokens": row["cache_read_tokens"],
+            "output_tokens": row["output_tokens"],
+            "thinking_tokens": row["thinking_tokens"],
+            "total_tokens": row["total_tokens"],
+            "input_usd": row["input_usd"],
+            "cache_read_usd": row["cache_read_usd"],
+            "output_usd": row["output_usd"],
+            "thinking_usd": row["thinking_usd"],
+            "total_usd": row["total_usd"],
+            "min_usd": row["min_usd"],
+            "max_usd": row["max_usd"],
+            "estimated": bool(row["estimated"]),
+            "by_model": self._parse_by_model_json(row["by_model_json"]),
+            "finished_at": float(row["finished_at"]),
+        }

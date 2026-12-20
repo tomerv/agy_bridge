@@ -19,14 +19,18 @@ from agy_bridge.telegram.formatters import (  # noqa: E402
     describe_watchdog_bootstatus,
     extract_inline_runtime_error,
     find_depleted_quota,
+    format_cost_html,
+    format_cost_model_name,
     format_duration_str,
     format_reboot_notice_html,
     format_relative_reset,
     format_reset_time,
     format_size,
     format_status_html,
+    format_tokens_short,
     format_turn_error_markdown,
     format_usage_html,
+    format_usd,
     format_weekly_reset,
     is_stale_model_error_text,
     progress_bar,
@@ -634,6 +638,111 @@ class FormattersAndModelsTest(unittest.TestCase):
         )
         self.assertIn("<b>agy CLI:</b> <i>unknown</i>", cli_mode)
         self.assertIn("<b>agy ACP:</b> <i>disabled (CLI mode)</i>", cli_mode)
+
+    def test_format_cost_status_spend_and_usage_footer(self) -> None:
+        self.assertEqual(format_usd(0.0), "$0.00")
+        self.assertEqual(format_usd(0.0042), "$0.0042")
+        self.assertEqual(format_usd(0.1234), "$0.123")
+        self.assertEqual(format_usd(2.149, estimated=True), "~$2.15")
+        self.assertEqual(format_tokens_short(950), "950")
+        self.assertEqual(format_tokens_short(42_300), "42.3K")
+        self.assertEqual(format_tokens_short(1_240_000), "1.24M")
+        self.assertEqual(format_cost_model_name("gemini-4-neon"), "Gemini 4 Neon")
+        self.assertEqual(format_cost_model_name("claude-opus-5-5+claude-sonnet-5-5"), "Claude Opus 5.5 + Claude Sonnet 5.5")
+
+        empty_html = format_cost_html(
+            title="Past 24h",
+            summary={"turns": 0},
+            topic_label="General",
+        )
+        self.assertIn("Estimated API Cost — Past 24h", empty_html)
+        self.assertIn("No tracked turns in this window yet.", empty_html)
+        self.assertNotIn("7d:", empty_html)
+
+        full_html = format_cost_html(
+            title="Past 24h",
+            summary={
+                "turns": 3,
+                "total_tokens": 1_500_000,
+                "total_usd": 0.42,
+                "input_usd": 0.12,
+                "cache_read_usd": 0.05,
+                "output_usd": 0.25,
+                "thinking_usd": 0.10,
+                "min_usd": 0.42,
+                "max_usd": 0.42,
+                "any_estimated": False,
+                "by_topic": [{"thread_id": 1, "label": "General", "turns": 3, "total_usd": 0.42, "any_estimated": False}],
+                "by_model": [
+                    {"model": "gemini-4-neon", "turns": 2, "total_tokens": 500_000, "total_usd": 0.22, "min_usd": 0.22, "max_usd": 0.22, "any_estimated": False},
+                    {"model": "gemini-4-hydrogen", "turns": 3, "total_tokens": 1_000_000, "total_usd": 0.20, "min_usd": 0.20, "max_usd": 0.20, "any_estimated": False},
+                ],
+            },
+            topic_label="General",
+            session_summary={"turns": 2, "total_tokens": 900_000, "total_usd": 0.30, "any_estimated": False},
+            last_turn={
+                "total_usd": 0.072,
+                "total_tokens": 250_000,
+                "duration_s": 145.0,
+                "estimated": False,
+                "by_model": [
+                    {"model": "gemini-4-neon", "total_usd": 0.036},
+                    {"model": "gemini-4-hydrogen", "total_usd": 0.036},
+                ],
+            },
+        )
+        self.assertIn("Estimated API Cost — Past 24h", full_html)
+        self.assertNotIn("Past 7d:", full_html)
+        self.assertIn("\n  • <b>Session:</b> $0.300 (2 turns · 900K tok)\n  • <b>Last turn:</b> $0.072 (250K tok · 2m — Gemini 4 Neon $0.036 + Gemini 4 Hydrogen $0.036)", full_html)
+
+        est_html = format_cost_html(
+            title="Past 7d",
+            summary={
+                "turns": 1,
+                "total_tokens": 100_000,
+                "total_usd": 0.36,
+                "input_usd": 0.15,
+                "cache_read_usd": 0.015,
+                "output_usd": 0.195,
+                "thinking_usd": 0.0,
+                "min_usd": 0.24,
+                "max_usd": 0.48,
+                "any_estimated": True,
+                "by_topic": [],
+                "by_model": [
+                    {"model": "gemini-4-neon+gemini-4-hydrogen", "turns": 1, "total_tokens": 100_000, "total_usd": 0.36, "min_usd": 0.24, "max_usd": 0.48, "any_estimated": True},
+                ],
+            },
+            topic_label="General",
+            show_by_topic=False,
+        )
+        self.assertIn("~$0.360 (1 turn · 100K tok) (range $0.240–$0.480)", est_html)
+        self.assertIn("range $0.240–$0.480", est_html)
+
+        status_html = format_status_html(
+            label="General",
+            uptime="1h",
+            cpu_pct=5.0,
+            load_str="0.1, 0.1, 0.1",
+            mem_used_gib=1.0,
+            mem_total_gib=8.0,
+            mem_pct=12.5,
+            busy_seconds=None,
+            queue_depth=0,
+            active_topics=0,
+            model_label="Test",
+            workspace="/ws",
+            conv_id="cid-1",
+            spend_summary="session $0.300 (2 turns) · last $0.072",
+        )
+        self.assertIn("• <b>Spend:</b> session $0.300 (2 turns) · last $0.072", status_html)
+
+        usage_html = format_usage_html(
+            {"groups": [{"name": "Gemini Models", "five_hour_pct": 80.0, "weekly_pct": 70.0}]},
+            threshold=20.0,
+            spend_footer="<b>Bridge spend:</b> 24h $0.420 · 7d $1.20 (<code>/cost</code> for details)",
+        )
+        self.assertIn("\n\n💰 <b>Bridge spend:</b> 24h $0.420 · 7d $1.20", usage_html)
 
 
 if __name__ == "__main__":

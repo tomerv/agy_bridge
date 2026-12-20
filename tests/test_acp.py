@@ -872,6 +872,96 @@ for line in sys.stdin:
         self.assertAlmostEqual(done_evs[0]["cost_usd"], expected_usd, places=6)
         self.assertEqual(done_evs[0]["token_usage"]["cache_read"], 4000)
 
+    async def test_acp_run_turn_uses_transcript_per_model_cost(self) -> None:
+        from unittest import mock
+
+        brain_dir = self.root / "brain"
+        sid = "sid-orch-exact"
+        tpath = brain_dir / sid / ".system_generated" / "logs" / "transcript.jsonl"
+        tpath.parent.mkdir(parents=True, exist_ok=True)
+        # Pre-existing prior turn row that must be ignored via snapshot offset
+        tpath.write_text(
+            json.dumps({
+                "type": "PLANNER_RESPONSE",
+                "model": "gemini-pro-orchestrator-neon",
+                "input_tokens": 999999,
+                "cache_read_tokens": 0,
+                "output_tokens": 99999,
+            }) + "\n",
+            encoding="utf-8",
+        )
+
+        orch_script = f'''#!/usr/bin/env python3
+import json, pathlib, sys
+tpath = pathlib.Path({str(tpath)!r})
+for line in sys.stdin:
+    msg = json.loads(line)
+    mid = msg.get("id")
+    method = msg.get("method")
+    if method == "initialize":
+        res = {{"protocolVersion": 1, "agentInfo": {{"name": "Fake", "version": "1.6.1"}}}}
+    elif method == "session/new":
+        res = {{"sessionId": "{sid}", "models": {{"currentModelId": "gemini-pro-orchestrator-neon"}}}}
+    elif method == "session/set_model":
+        res = {{}}
+    elif method == "session/prompt":
+        with tpath.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps({{"type": "PLANNER_RESPONSE", "model": "gemini-pro-orchestrator-neon", "input_tokens": 10000, "cache_read_tokens": 50000, "output_tokens": 2000}}) + "\\n")
+            fh.write(json.dumps({{"type": "PLANNER_RESPONSE", "model": "gemini-flash-worker-agy", "input_tokens": 20000, "cache_read_tokens": 100000, "output_tokens": 4000}}) + "\\n")
+        sys.stdout.write(json.dumps({{
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {{
+                "sessionId": "{sid}",
+                "update": {{"sessionUpdate": "agent_message_chunk", "content": {{"type": "text", "text": "done"}}}},
+            }},
+        }}) + "\\n")
+        sys.stdout.flush()
+        res = {{
+            "stopReason": "end_turn",
+            "usage": {{
+                "inputTokens": 30000,
+                "cachedReadTokens": 150000,
+                "outputTokens": 6000,
+                "thoughtTokens": 3000,
+                "totalTokens": 186000,
+            }},
+        }}
+    else:
+        res = {{}}
+    sys.stdout.write(json.dumps({{"jsonrpc": "2.0", "id": mid, "result": res}}) + "\\n")
+    sys.stdout.flush()
+'''
+        fake_bin = self.root / "fake-acp-orch-exact"
+        fake_bin.write_text(orch_script, encoding="utf-8")
+        fake_bin.chmod(0o755)
+        client = AcpClient(agy_bin=str(fake_bin), sock_path=self.sock_path, brain_dir=brain_dir)
+        try:
+            with mock.patch.dict(os.environ, {"AGY_MODEL_PRICING_PATH": str(self.root / "missing.json")}):
+                res = await client.run_turn(
+                    "multi-model",
+                    self.ws1,
+                    9,
+                    model_spec={
+                        "model": "gemini-pro-orchestrator-neon",
+                        "orchestrator": {
+                            "planner": "Gemini 4 Neon (Medium)",
+                            "executor": "Gemini 4 Hydrogen (Medium)",
+                        },
+                    },
+                )
+        finally:
+            await client.stop()
+
+        assert res.cost_usd is not None
+        self.assertFalse(res.cost_usd["estimated"])
+        self.assertEqual(res.cost_usd["source"], "transcript")
+        self.assertEqual(len(res.cost_usd["by_model"]), 2)
+        self.assertEqual([m["model"] for m in res.cost_usd["by_model"]], ["gemini-4-neon", "gemini-4-hydrogen"])
+        neon_usd = (10000 * 3.0 + 50000 * 0.15 + 2000 * 15.0) / 1e6
+        hyd_usd = (20000 * 1.5 + 100000 * 0.075 + 4000 * 7.5) / 1e6
+        self.assertAlmostEqual(res.cost_usd["total_usd"], neon_usd + hyd_usd, places=6)
+
 
 if __name__ == "__main__":
     unittest.main()
