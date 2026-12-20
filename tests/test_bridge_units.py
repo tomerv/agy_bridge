@@ -1763,6 +1763,7 @@ class DeliverFinalMessageTest(unittest.IsolatedAsyncioTestCase):
     async def test_periodic_agy_update_check_loop_runs_and_stops_cleanly(self) -> None:
         self.bridge.config.agy_update_check_interval = 0.02
         called = asyncio.Event()
+        pricing_called = asyncio.Event()
 
         async def _fake_update(**kwargs: object) -> AgyUpdateResult:
             called.set()
@@ -1773,13 +1774,21 @@ class DeliverFinalMessageTest(unittest.IsolatedAsyncioTestCase):
                 after_version="1.5.31",
             )
 
-        with mock.patch.object(self.bridge.runner, "update_agy", side_effect=_fake_update) as upd_mock:
+        async def _fake_pricing() -> None:
+            pricing_called.set()
+
+        with (
+            mock.patch.object(self.bridge.runner, "update_agy", side_effect=_fake_update) as upd_mock,
+            mock.patch.object(self.bridge, "_refresh_model_pricing", side_effect=_fake_pricing) as pr_mock,
+        ):
             task = asyncio.create_task(self.bridge._agy_update_check_loop())
             await asyncio.wait_for(called.wait(), timeout=2.0)
+            await asyncio.wait_for(pricing_called.wait(), timeout=2.0)
             self.bridge._stop_event.set()
             await asyncio.wait_for(task, timeout=2.0)
 
         upd_mock.assert_called()
+        pr_mock.assert_called()
         self.assertEqual(
             upd_mock.call_args.kwargs,
             {"timeout": 90.0, "reason": "periodic", "recycle_acp": True},
@@ -1923,6 +1932,210 @@ class CollectDiskUsageTest(unittest.TestCase):
 
         self.assertGreaterEqual(len(disks), 1)
         self.assertEqual(disks[0].mountpoint, "/")
+
+
+class ModelPricingRefreshTests(unittest.TestCase):
+    SAMPLE_PAYLOAD = {
+        "data": [
+            {
+                "id": "google/gemini-helium",
+                "pricing": {"prompt": "0.0000015", "completion": "0.0000075", "input_cache_read": "0.000000075"},
+            },
+            {
+                "id": "~google/gemini-helium-latest",
+                "pricing": {"prompt": "0.0000099", "completion": "0.000099"},
+            },
+            {
+                "id": "google/gemini-helium:batch",
+                "pricing": {"prompt": "0.00000075", "completion": "0.00000375"},
+            },
+            {
+                "id": "google/gemini-4-hydrogen",
+                "pricing": {"prompt": "0.0000015", "completion": "0.0000075", "input_cache_read": "0.000000075"},
+            },
+            {
+                "id": "google/gemini-4-neon",
+                "pricing": {"prompt": "0.000003", "completion": "0.000015", "input_cache_read": "0.00000015"},
+            },
+            {
+                "id": "google/gemini-4-carbon",
+                "pricing": {"prompt": "0.000004", "completion": "0.00002", "input_cache_read": "0.0000002"},
+            },
+            {
+                "id": "anthropic/claude-sonnet-5.5",
+                "pricing": {"prompt": "0.000002", "completion": "0.00001", "input_cache_read": "0.0000001"},
+            },
+            {
+                "id": "anthropic/claude-opus-5.5",
+                "pricing": {"prompt": "0.000004", "completion": "0.00002"},
+            },
+            {
+                "id": "openai/gpt-5",
+                "pricing": {"prompt": "0.000005", "completion": "0.00002"},
+            },
+        ]
+    }
+
+    def test_parse_openrouter_models_payload_normalizes_and_filters(self) -> None:
+        from agy_bridge.agy.pricing import parse_openrouter_models_payload
+
+        models = parse_openrouter_models_payload(self.SAMPLE_PAYLOAD)
+        self.assertEqual(
+            set(models.keys()),
+            {
+                "gemini-helium",
+                "gemini-4-hydrogen",
+                "gemini-4-neon",
+                "gemini-4-carbon",
+                "claude-sonnet-5-5",
+                "claude-opus-5-5",
+            },
+        )
+        self.assertEqual(models["gemini-helium"], {"input": 1.5, "cache_read": 0.075, "output": 7.5})
+        self.assertEqual(models["claude-sonnet-5-5"], {"input": 2.0, "cache_read": 0.1, "output": 10.0})
+        # Missing input_cache_read defaults to 5% of input
+        self.assertEqual(models["claude-opus-5-5"], {"input": 4.0, "cache_read": 0.2, "output": 20.0})
+
+        with self.assertRaises(ValueError):
+            parse_openrouter_models_payload({"data": []})
+        with self.assertRaises(ValueError):
+            parse_openrouter_models_payload({"data": [{"id": "google/gemini-helium", "pricing": {"prompt": "0.0000015", "completion": "0.0000075"}}]})
+
+    def test_refresh_model_pricing_sync_writes_cache_atomically(self) -> None:
+        import io
+        from agy_bridge.agy.pricing import refresh_model_pricing_sync
+
+        raw = json.dumps(self.SAMPLE_PAYLOAD).encode("utf-8")
+
+        class _FakeResp(io.BytesIO):
+            def __enter__(self) -> "_FakeResp":
+                return self
+
+            def __exit__(self, *args: object) -> None:
+                self.close()
+
+        with tempfile.TemporaryDirectory() as td:
+            cache_path = Path(td) / "model_pricing.json"
+            with mock.patch("agy_bridge.agy.pricing.urllib.request.urlopen", return_value=_FakeResp(raw)):
+                res = refresh_model_pricing_sync(cache_path=cache_path)
+            self.assertTrue(res.ok)
+            self.assertEqual(res.models_count, 6)
+            self.assertIsNotNone(res.updated_at)
+            doc = json.loads(cache_path.read_text(encoding="utf-8"))
+            self.assertEqual(doc["units"], "usd_per_mtok")
+            self.assertEqual(doc["models"]["gemini-4-neon"]["output"], 15.0)
+            # Ensure no leftover temp files
+            self.assertEqual([p.name for p in Path(td).iterdir()], ["model_pricing.json"])
+
+            # Bad payload fails cleanly without overwriting existing cache
+            with mock.patch("agy_bridge.agy.pricing.urllib.request.urlopen", return_value=_FakeResp(b'{"data":[]}')):
+                bad_res = refresh_model_pricing_sync(cache_path=cache_path)
+            self.assertFalse(bad_res.ok)
+            self.assertIn("gemini-4-neon", json.loads(cache_path.read_text(encoding="utf-8"))["models"])
+
+    def test_load_pricing_table_normalize_and_compute_token_cost(self) -> None:
+        import os
+        from agy_bridge.agy.pricing import (
+            compute_token_cost,
+            lookup_model_pricing,
+            normalize_model_key,
+        )
+
+        self.assertEqual(normalize_model_key("Gemini 4 Neon (Medium)"), "gemini-4-neon-medium")
+        self.assertEqual(normalize_model_key("Gemini Helium (Low)"), "gemini-helium-low")
+        self.assertEqual(normalize_model_key("Gemini Neon (High)"), "gemini-4-neon-high")
+        self.assertEqual(normalize_model_key("Claude Opus 5.5 (High)"), "claude-opus-5-5-high")
+
+        with tempfile.TemporaryDirectory() as td:
+            cache = Path(td) / "model_pricing.json"
+            # Missing cache -> built-in fallback
+            fb = lookup_model_pricing("gemini-helium-low", cache_path=cache)
+            assert fb is not None
+            self.assertEqual(fb[0], "gemini-helium")
+            self.assertEqual(fb[1]["input"], 1.5)
+
+            # CLI snake_case (thinking NOT double-counted)
+            cli_cost = compute_token_cost(
+                "gemini-4-hydrogen-medium",
+                {
+                    "input_tokens": 1_000_000,
+                    "cache_read_tokens": 1_000_000,
+                    "output_tokens": 1_000_000,
+                    "thinking_tokens": 400_000,
+                    "total_tokens": 2_000_000,
+                },
+                cache_path=cache,
+            )
+            assert cli_cost is not None
+            self.assertFalse(cli_cost["estimated"])
+            self.assertAlmostEqual(cli_cost["total_usd"], 9.075, places=6)
+            self.assertAlmostEqual(cli_cost["thinking_usd"], 3.0, places=6)
+            self.assertAlmostEqual(cli_cost["visible_output_usd"], 4.5, places=6)
+
+            # ACP camelCase
+            acp_cost = compute_token_cost(
+                "gemini-helium-low",
+                {
+                    "inputTokens": 2000,
+                    "cachedReadTokens": 4000,
+                    "outputTokens": 100,
+                    "thoughtTokens": 40,
+                    "totalTokens": 2100,
+                },
+                cache_path=cache,
+            )
+            assert acp_cost is not None
+            self.assertFalse(acp_cost["estimated"])
+            self.assertAlmostEqual(
+                acp_cost["total_usd"],
+                (2000 * 1.5 + 4000 * 0.075 + 100 * 7.5) / 1e6,
+                places=6,
+            )
+
+            # Orchestrator midpoint range [executor, planner]
+            orch_cost = compute_token_cost(
+                "gemini-pro-orchestrator-neon",
+                {
+                    "inputTokens": 100_000,
+                    "cachedReadTokens": 200_000,
+                    "outputTokens": 10_000,
+                    "thoughtTokens": 4_000,
+                    "totalTokens": 110_000,
+                },
+                model_spec={
+                    "model": "gemini-pro-orchestrator-neon",
+                    "orchestrator": {
+                        "planner": "Gemini 4 Neon (Medium)",
+                        "executor": "Gemini 4 Hydrogen (Medium)",
+                    },
+                },
+                cache_path=cache,
+            )
+            assert orch_cost is not None
+            self.assertTrue(orch_cost["estimated"])
+            self.assertEqual(orch_cost["pricing_model"], "gemini-4-neon+gemini-4-hydrogen")
+            # Hydrogen: 0.15 + 0.015 + 0.075 = 0.24; Neon: 0.30 + 0.03 + 0.15 = 0.48; Mid: 0.36
+            self.assertAlmostEqual(orch_cost["min_usd"], 0.24, places=6)
+            self.assertAlmostEqual(orch_cost["max_usd"], 0.48, places=6)
+            self.assertAlmostEqual(orch_cost["total_usd"], 0.36, places=6)
+
+            # Total-only legacy usage returns None
+            self.assertIsNone(compute_token_cost("gemini-helium-low", {"totalTokens": 123}, cache_path=cache))
+
+            # Cache override + mtime refresh + corrupt fallback
+            cache.write_text(
+                json.dumps({"models": {"gemini-helium": {"input": 1.0, "cache_read": 0.05, "output": 5.0}}}),
+                encoding="utf-8",
+            )
+            os.utime(cache, (1_800_000_000, 1_800_000_000))
+            ov = lookup_model_pricing("gemini-helium-low", cache_path=cache)
+            assert ov is not None
+            self.assertEqual(ov[1]["output"], 5.0)
+            cache.write_text("{corrupt", encoding="utf-8")
+            os.utime(cache, (1_800_000_010, 1_800_000_010))
+            fb2 = lookup_model_pricing("gemini-helium-low", cache_path=cache)
+            assert fb2 is not None
+            self.assertEqual(fb2[1]["output"], 7.5)
 
 
 if __name__ == "__main__":

@@ -781,6 +781,97 @@ class AcpClientTest(unittest.IsolatedAsyncioTestCase):
         finally:
             await client.stop()
 
+    async def test_acp_run_turn_computes_cost_and_traces_breakdown(self) -> None:
+        from unittest import mock
+        from agy_bridge.core.trace import TraceLogger
+
+        usage_script = '''#!/usr/bin/env python3
+import json, sys
+for line in sys.stdin:
+    msg = json.loads(line)
+    mid = msg.get("id")
+    method = msg.get("method")
+    if method == "initialize":
+        res = {"protocolVersion": 1, "agentInfo": {"name": "Fake", "version": "1.6.1"}}
+    elif method == "session/new":
+        res = {"sessionId": "sid-cost-1", "models": {"currentModelId": "gemini-helium-low"}}
+    elif method == "session/set_model":
+        res = {}
+    elif method == "session/prompt":
+        sys.stdout.write(json.dumps({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "sid-cost-1",
+                "update": {
+                    "sessionUpdate": "usage_update",
+                    "used": 2100,
+                    "size": 1048576,
+                    "_meta": {"antigravity": {"turnUsage": {
+                        "inputTokens": 2000,
+                        "cachedReadTokens": 4000,
+                        "outputTokens": 100,
+                        "thoughtTokens": 40,
+                        "totalTokens": 2100,
+                    }}},
+                },
+            },
+        }) + "\\n")
+        sys.stdout.write(json.dumps({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "sid-cost-1",
+                "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "ok"}},
+            },
+        }) + "\\n")
+        sys.stdout.flush()
+        # Omit usage from prompt result to also verify fallback to turnUsage
+        res = {"stopReason": "end_turn"}
+    elif method == "session/close":
+        res = {}
+    else:
+        res = {}
+    sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": mid, "result": res}) + "\\n")
+    sys.stdout.flush()
+'''
+        fake_usage_bin = self.root / "fake-acp-usage"
+        fake_usage_bin.write_text(usage_script, encoding="utf-8")
+        fake_usage_bin.chmod(0o755)
+        trace_path = self.root / "cost_trace.jsonl"
+        trace = TraceLogger(trace_path)
+        client = AcpClient(agy_bin=str(fake_usage_bin), sock_path=self.sock_path, trace=trace)
+        try:
+            with mock.patch.dict(os.environ, {"AGY_MODEL_PRICING_PATH": str(self.root / "missing.json")}):
+                res = await client.run_turn(
+                    "cost check",
+                    self.ws1,
+                    7,
+                    model_spec={"model": "gemini-helium-low"},
+                )
+        finally:
+            await client.stop()
+            trace.close()
+
+        self.assertEqual(res.status, "SUCCESS")
+        self.assertEqual(res.model, "gemini-helium-low")
+        self.assertEqual(res.total_tokens, 2100)
+        self.assertEqual(
+            res.token_usage,
+            {"input": 2000, "cache_read": 4000, "output": 100, "thinking": 40, "total": 2100},
+        )
+        assert res.cost_usd is not None
+        self.assertFalse(res.cost_usd["estimated"])
+        expected_usd = (2000 * 1.5 + 4000 * 0.075 + 100 * 7.5) / 1e6
+        self.assertAlmostEqual(res.cost_usd["total_usd"], expected_usd, places=6)
+
+        trace_evs = [json.loads(l) for l in trace_path.read_text(encoding="utf-8").splitlines() if l.strip()]
+        done_evs = [e for e in trace_evs if e.get("event") == "prompt_done"]
+        self.assertEqual(len(done_evs), 1)
+        self.assertEqual(done_evs[0]["model"], "gemini-helium-low")
+        self.assertAlmostEqual(done_evs[0]["cost_usd"], expected_usd, places=6)
+        self.assertEqual(done_evs[0]["token_usage"]["cache_read"], 4000)
+
 
 if __name__ == "__main__":
     unittest.main()

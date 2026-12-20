@@ -13,6 +13,7 @@ from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
 
+from agy_bridge.agy.pricing import compute_token_cost, extract_token_usage
 from agy_bridge.agy.runner import (
     STREAM_BUFFER_LIMIT,
     AgyTurnResult,
@@ -752,6 +753,7 @@ class AcpClient:
             tool_names: dict[str, str] = {}
             flush_lock = asyncio.Lock()
             idle_flush_task: asyncio.Task[None] | None = None
+            last_turn_usage: dict[str, Any] | None = None
 
             def _cancel_idle_flush() -> None:
                 nonlocal idle_flush_task
@@ -810,6 +812,7 @@ class AcpClient:
                 idle_flush_task = asyncio.create_task(_wait_and_flush())
 
             async def _handle_update(u: dict[str, Any]) -> None:
+                nonlocal last_turn_usage
                 kind = str(u.get("sessionUpdate") or "")
                 progress_msg: str | None = None
                 if kind == "agent_thought_chunk":
@@ -883,6 +886,11 @@ class AcpClient:
                     if kind == "usage_update":
                         extra["used"] = u.get("used")
                         extra["size"] = u.get("size")
+                        meta = u.get("_meta")
+                        ag_meta = meta.get("antigravity") if isinstance(meta, dict) else None
+                        turn_usage = ag_meta.get("turnUsage") if isinstance(ag_meta, dict) else None
+                        if isinstance(turn_usage, dict) and turn_usage:
+                            last_turn_usage = turn_usage
                     self._trace_event(
                         "stream_update",
                         tid=thread_id,
@@ -935,13 +943,23 @@ class AcpClient:
 
             elapsed = time.monotonic() - turn_started_at
             stop_reason = str(res.get("stopReason") or "")
-            usage = res.get("usage") if isinstance(res.get("usage"), dict) else {}
+            res_usage = res.get("usage")
+            usage = (
+                res_usage
+                if isinstance(res_usage, dict) and res_usage
+                else (last_turn_usage or {})
+            )
             total_tokens: int | None = None
             if usage and usage.get("totalTokens") is not None:
                 try:
                     total_tokens = int(usage["totalTokens"])
                 except (TypeError, ValueError):
                     pass
+            active_model = desired_model or self._sessions.get(session_id, {}).get("model_id")
+            token_usage = extract_token_usage(usage)
+            cost_usd = compute_token_cost(
+                active_model, usage, model_spec=model_spec
+            )
 
             final_text = tracker.final_text()
             inline_err = extract_inline_runtime_error(
@@ -969,6 +987,10 @@ class AcpClient:
                 status=status,
                 elapsed_ms=round(elapsed * 1000, 1),
                 total_tokens=total_tokens,
+                model=active_model,
+                token_usage=token_usage,
+                cost_usd=(cost_usd["total_usd"] if cost_usd is not None else None),
+                cost_breakdown=cost_usd,
                 final_len=len(final_text),
                 mid_turn_count=tracker.delivered_mid_turn_count,
                 has_questions=bool(tracker.pending_questions),
@@ -986,6 +1008,9 @@ class AcpClient:
                 exit_code=0 if not error_msg else 1,
                 pending_questions=tracker.pending_questions,
                 delivered_mid_turn_count=tracker.delivered_mid_turn_count,
+                model=active_model,
+                token_usage=token_usage,
+                cost_usd=cost_usd,
             )
         finally:
             self._active_turns = max(0, self._active_turns - 1)

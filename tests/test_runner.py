@@ -767,6 +767,56 @@ sys.exit(1)
                 else:
                     os.environ["AGY_CLI_DISABLE_AUTO_UPDATE"] = saved_disable
 
+    async def test_cli_run_turn_computes_cost_and_traces_breakdown(self) -> None:
+        from unittest import mock
+        from agy_bridge.core.trace import TraceLogger
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ws = root / "ws"
+            ws.mkdir()
+            fake_cli = root / "fake-cli"
+            fake_cli.write_text(
+                """#!/usr/bin/env python3
+import json
+print(json.dumps({"event": "init", "conversation_id": "conv-cost", "model": "gemini-4-hydrogen-medium"}))
+print(json.dumps({"event": "step_update", "step_update": {"step_type": "agent_response", "text_delta": "hi"}}))
+print(json.dumps({"event": "result", "result": {"status": "SUCCESS", "duration_seconds": 2.0, "usage": {
+    "input_tokens": 3000,
+    "cache_read_tokens": 10000,
+    "output_tokens": 400,
+    "thinking_tokens": 150,
+    "total_tokens": 3400,
+}}}))
+""",
+                encoding="utf-8",
+            )
+            fake_cli.chmod(0o755)
+            trace_path = root / "cli_trace.jsonl"
+            trace = TraceLogger(trace_path)
+            runner = AgyRunner(agy_bin=str(fake_cli), use_acp=False, trace=trace)
+            with mock.patch.dict(os.environ, {"AGY_MODEL_PRICING_PATH": str(root / "missing.json")}):
+                res = await runner.run_turn(prompt="cost", workspace_dir=ws, thread_id=5)
+
+            self.assertEqual(res.status, "SUCCESS")
+            self.assertEqual(res.model, "gemini-4-hydrogen-medium")
+            self.assertEqual(res.total_tokens, 3400)
+            self.assertEqual(
+                res.token_usage,
+                {"input": 3000, "cache_read": 10000, "output": 400, "thinking": 150, "total": 3400},
+            )
+            assert res.cost_usd is not None
+            self.assertFalse(res.cost_usd["estimated"])
+            expected_usd = (3000 * 1.5 + 10000 * 0.075 + 400 * 7.5) / 1e6
+            self.assertAlmostEqual(res.cost_usd["total_usd"], expected_usd, places=6)
+
+            evs = [json.loads(l) for l in trace_path.read_text(encoding="utf-8").splitlines() if l.strip()]
+            done_evs = [e for e in evs if e.get("event") == "cli_result"]
+            self.assertEqual(len(done_evs), 1)
+            self.assertEqual(done_evs[0]["model"], "gemini-4-hydrogen-medium")
+            self.assertAlmostEqual(done_evs[0]["cost_usd"], expected_usd, places=6)
+            self.assertEqual(done_evs[0]["cost_breakdown"]["thinking_usd"], round(150 * 7.5 / 1e6, 6))
+
 
 async def _async_append(lst: list[str], val: str) -> None:
     lst.append(val)

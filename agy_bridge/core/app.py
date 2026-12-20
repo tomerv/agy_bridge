@@ -31,6 +31,7 @@ from telegram.ext import (
 )
 
 from agy_bridge.agy.acp import AcpError
+from agy_bridge.agy.pricing import refresh_model_pricing
 from agy_bridge.agy.runner import AgyRunner, AgyTurnResult
 from agy_bridge.core.config import EX_CONFIG, BridgeConfig
 from agy_bridge.core.ipc import BridgeIpcServer
@@ -592,8 +593,33 @@ class AgyBridge(
             self._update_check_task = asyncio.create_task(self._agy_update_check_loop())
         await self._stop_event.wait()
 
+    async def _refresh_model_pricing(self) -> None:
+        """Fetch live OpenRouter pricing into the shared JSON cache (non-fatal on failure)."""
+        try:
+            res = await refresh_model_pricing(timeout=15.0)
+            self._log_action(
+                "model_pricing_refresh",
+                ok=res.ok,
+                models_count=res.models_count,
+                cache_path=res.cache_path,
+                updated_at=res.updated_at,
+                error=res.error,
+                level=(logging.INFO if res.ok else logging.WARNING),
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            err_text = format_exception_text(exc)
+            LOGGER.warning("Periodic model pricing refresh failed: %s", err_text)
+            self._log_action(
+                "model_pricing_refresh",
+                ok=False,
+                error=err_text,
+                level=logging.WARNING,
+            )
+
     async def _agy_update_check_loop(self) -> None:
-        """Periodically run `agy update` and recycle idle `agy acp` when updated."""
+        """Periodically run `agy update`, recycle idle `agy acp`, and refresh model pricing."""
         interval = self.config.agy_update_check_interval
         if interval <= 0:
             return
@@ -637,6 +663,7 @@ class AgyBridge(
                         error=err_text,
                         level=logging.WARNING,
                     )
+                await self._refresh_model_pricing()
         finally:
             self._next_update_check_at = None
 
@@ -1430,6 +1457,7 @@ class AgyBridge(
                 (time.monotonic() - (state.active_started_at or time.monotonic())) * 1000,
                 1,
             )
+            result_cost = getattr(result, "cost_usd", None)
             self._log_action(
                 "turn_end",
                 tid=tid,
@@ -1441,6 +1469,11 @@ class AgyBridge(
                 cancelled=result.cancelled,
                 steered=state.steered,
                 dispatched=getattr(result, "dispatched", True),
+                model=getattr(result, "model", None),
+                total_tokens=getattr(result, "total_tokens", None),
+                token_usage=getattr(result, "token_usage", None),
+                cost_usd=(result_cost.get("total_usd") if isinstance(result_cost, dict) else None),
+                cost_breakdown=result_cost,
                 final_len=len(result.final_text or ""),
                 mid_turn_count=getattr(result, "delivered_mid_turn_count", 0),
                 has_questions=bool(result.pending_questions),

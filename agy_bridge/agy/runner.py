@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
+from agy_bridge.agy.pricing import compute_token_cost, extract_token_usage
 from agy_bridge.core.trace import TraceLogger, preview_text
 from agy_bridge.telegram.formatters import AcpStatusInfo
 
@@ -40,6 +41,9 @@ class AgyTurnResult:
     pending_questions: list[dict[str, Any]] | None = None
     dispatched: bool = True
     delivered_mid_turn_count: int = 0
+    model: str | None = None
+    token_usage: dict[str, int | None] | None = None
+    cost_usd: dict[str, Any] | None = None
 
 
 @dataclass
@@ -1222,6 +1226,13 @@ class AgyRunner:
         status = "UNKNOWN"
         duration_seconds: float | None = None
         total_tokens: int | None = None
+        token_usage: dict[str, int | None] | None = None
+        cost_usd: dict[str, Any] | None = None
+        active_model: str | None = None
+        if isinstance(model_spec, dict):
+            raw_m = model_spec.get("model")
+            if isinstance(raw_m, str) and raw_m.strip():
+                active_model = raw_m.strip()
         error_msg: str | None = None
 
         assert proc.stdout is not None
@@ -1249,6 +1260,9 @@ class AgyRunner:
                         tailer.attach(cid)
                         if on_conversation_id is not None:
                             await on_conversation_id(cid)
+                    init_model = ev.get("model")
+                    if not active_model and isinstance(init_model, str) and init_model.strip():
+                        active_model = init_model.strip()
                     self._trace_event("cli_init", tid=thread_id, sid=resolved_conv_id)
                     if on_progress is not None:
                         await on_progress(thinking_status)
@@ -1331,12 +1345,17 @@ class AgyRunner:
                             duration_seconds = float(res["duration_seconds"])
                         except (TypeError, ValueError):
                             pass
-                    usage = res.get("usage") or {}
-                    if isinstance(usage, dict) and usage.get("total_tokens") is not None:
+                    raw_usage = res.get("usage")
+                    usage = raw_usage if isinstance(raw_usage, dict) else {}
+                    if usage and usage.get("total_tokens") is not None:
                         try:
                             total_tokens = int(usage["total_tokens"])
                         except (TypeError, ValueError):
                             pass
+                    token_usage = extract_token_usage(usage)
+                    cost_usd = compute_token_cost(
+                        active_model, usage, model_spec=model_spec
+                    )
                     if res.get("error"):
                         error_msg = str(res["error"])
                     for field_name in ("text", "response", "message"):
@@ -1375,6 +1394,10 @@ class AgyRunner:
             status=status,
             duration_seconds=duration_seconds,
             total_tokens=total_tokens,
+            model=active_model,
+            token_usage=token_usage,
+            cost_usd=(cost_usd["total_usd"] if cost_usd is not None else None),
+            cost_breakdown=cost_usd,
             final_len=len(final_text),
             mid_turn_count=tracker.delivered_mid_turn_count,
             error=error_msg,
@@ -1390,6 +1413,9 @@ class AgyRunner:
             cancelled=run_handle.cancelled,
             exit_code=exit_code,
             delivered_mid_turn_count=tracker.delivered_mid_turn_count,
+            model=active_model,
+            token_usage=token_usage,
+            cost_usd=cost_usd,
         )
 
     async def get_usage(self, cwd: Path | None = None, *, timeout: float = 30.0) -> dict[str, Any]:

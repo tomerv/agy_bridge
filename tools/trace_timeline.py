@@ -2039,12 +2039,15 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       };
     }
     if (ev.event === "prompt_done") {
+      const costTxt = ev.cost_usd !== undefined && ev.cost_usd !== null
+        ? `, cost=$${Number(ev.cost_usd).toFixed(4)}`
+        : "";
       return {
         cat: "setup",
         tag: `L${ev.lineNo}`,
         title: "prompt_done",
         subord: ev.stop_reason || ev.status || "",
-        bodyText: `stop_reason=${ev.stop_reason}, status=${ev.status}, final_len=${ev.final_len}, total_tokens=${ev.total_tokens !== undefined ? ev.total_tokens.toLocaleString() : "?"}`,
+        bodyText: `stop_reason=${ev.stop_reason}, status=${ev.status}, final_len=${ev.final_len}, total_tokens=${ev.total_tokens !== undefined ? ev.total_tokens.toLocaleString() : "?"}${costTxt}`,
         mono: true,
         rich: false
       };
@@ -2114,13 +2117,16 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       const tokTxt = ev.total_tokens !== undefined && ev.total_tokens !== null
         ? Number(ev.total_tokens).toLocaleString()
         : "?";
+      const costTxt = ev.cost_usd !== undefined && ev.cost_usd !== null
+        ? `, cost=$${Number(ev.cost_usd).toFixed(4)}`
+        : "";
       const errTxt = ev.error ? `, error=${ev.error}` : "";
       return {
         cat: "setup",
         tag: `L${ev.lineNo}`,
         title: "cli_result",
         subord: ev.status || "",
-        bodyText: `status=${ev.status || "?"}${durTxt}, final_len=${ev.final_len ?? "?"}, total_tokens=${tokTxt}${errTxt}`,
+        bodyText: `status=${ev.status || "?"}${durTxt}, final_len=${ev.final_len ?? "?"}, total_tokens=${tokTxt}${costTxt}${errTxt}`,
         mono: true,
         rich: false
       };
