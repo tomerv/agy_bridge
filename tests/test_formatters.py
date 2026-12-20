@@ -694,7 +694,7 @@ class FormattersAndModelsTest(unittest.TestCase):
         )
         self.assertIn("Estimated API Cost — Past 24h", full_html)
         self.assertNotIn("Past 7d:", full_html)
-        self.assertIn("\n  • <b>Session:</b> $0.300 (2 turns · 900K tok)\n  • <b>Last turn:</b> $0.072 (250K tok · 2m — Gemini 4 Neon $0.036 + Gemini 4 Hydrogen $0.036)", full_html)
+        self.assertIn("\n  • <b>Session:</b> $0.300 (2 turns · 900K tok)\n  • <b>Last turn:</b> $0.072 (2m 25s · 250K tok — Gemini 4 Neon $0.036 + Gemini 4 Hydrogen $0.036)", full_html)
 
         est_html = format_cost_html(
             title="Past 7d",
@@ -780,8 +780,30 @@ class FormattersAndModelsTest(unittest.TestCase):
             now=ref,
         )
         self.assertIn(
-            "• <b>Last turn:</b> $0.072 (18:16:17–18:16:33 · 250K tok · 16s — Gemini 4 Neon $0.036 + Gemini 4 Hydrogen $0.036)",
+            "• <b>Last turn:</b> $0.072 (18:16:17–18:16:33 · 16s · 250K tok — Gemini 4 Neon $0.036 + Gemini 4 Hydrogen $0.036)",
             rendered,
+        )
+        multi_min_end = datetime(2026, 12, 20, 19, 25, 27, tzinfo=tz).timestamp()
+        multi_min_html = format_cost_html(
+            title="Past 24h",
+            summary={"turns": 0},
+            topic_label="General",
+            last_turn={
+                "total_usd": 0.958,
+                "total_tokens": 3_480_000,
+                "duration_s": 162.0,
+                "finished_at": multi_min_end,
+                "estimated": False,
+                "by_model": [
+                    {"model": "gemini-4-neon", "total_usd": 0.191},
+                    {"model": "gemini-4-hydrogen", "total_usd": 0.768},
+                ],
+            },
+            now=ref,
+        )
+        self.assertIn(
+            "• <b>Last turn:</b> $0.958 (19:22:45–19:25:27 · 2m 42s · 3.48M tok — Gemini 4 Neon $0.191 + Gemini 4 Hydrogen $0.768)",
+            multi_min_html,
         )
 
 

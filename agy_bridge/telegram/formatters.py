@@ -593,6 +593,17 @@ def format_turn_interval(
     return f"{start_dt.strftime('%b %d %H:%M:%S')}–{end_dt.strftime('%b %d %H:%M:%S')}"
 
 
+def _format_turn_duration(seconds: float) -> str:
+    """Format turn duration concisely with second precision under 1 hour (e.g. '16s', '2m 42s')."""
+    secs = max(0, int(round(seconds)))
+    if secs < 60:
+        return f"{secs}s"
+    if secs < 3600:
+        mins, rem = divmod(secs, 60)
+        return f"{mins}m {rem}s" if rem else f"{mins}m"
+    return format_duration_str(secs)
+
+
 def format_turn_spend_inline(
     turn: dict[str, Any], *, now: datetime | None = None
 ) -> str:
@@ -619,12 +630,12 @@ def format_turn_spend_inline(
     )
     if interval:
         meta_parts.append(interval)
+    dur = turn.get("duration_s")
+    if dur is not None:
+        meta_parts.append(_format_turn_duration(float(dur)))
     tot_tok = turn.get("total_tokens")
     if tot_tok is not None:
         meta_parts.append(f"{format_tokens_short(tot_tok)} tok")
-    dur = turn.get("duration_s")
-    if dur is not None:
-        meta_parts.append(format_duration_str(float(dur)))
 
     by_model = turn.get("by_model")
     if isinstance(by_model, list) and len(by_model) > 1:

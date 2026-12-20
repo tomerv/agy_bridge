@@ -1943,7 +1943,7 @@ class DeliverFinalMessageTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("• <b>Session:</b> $0.120", sent_html[0])
         self.assertRegex(
             sent_html[0],
-            r"• <b>Last turn:</b> \$0\.120 \((?:[A-Z][a-z]{2} \d{2} )?\d{2}:\d{2}:\d{2}–(?:[A-Z][a-z]{2} \d{2} )?\d{2}:\d{2}:\d{2} · 200K tok · 30s",
+            r"• <b>Last turn:</b> \$0\.120 \((?:[A-Z][a-z]{2} \d{2} )?\d{2}:\d{2}:\d{2}–(?:[A-Z][a-z]{2} \d{2} )?\d{2}:\d{2}:\d{2} · 30s · 200K tok",
         )
         self.assertIn("Past 7d", sent_html[1])
         self.assertIn("$0.147 (2 turns", sent_html[1])
