@@ -16,24 +16,24 @@
   "models": {
     "low_quota_threshold_percent": 20,
     "primary_group_name": "Gemini Models",
-    "default_preset": "orchestrator-neon-medium-hydrogen-medium",
+    "default_preset": "orchestrator-neon-medium-helium-medium",
     "fallback_preset": "orchestrator-opus-high-sonnet-medium",
     "presets": {
-      "orchestrator-neon-medium-hydrogen-medium": {
-        "label": "Orchestrator: Neon Medium + Hydrogen Medium",
+      "orchestrator-neon-medium-helium-medium": {
+        "label": "Orchestrator: Neon Medium + Helium Medium",
         "model": "gemini-pro-orchestrator-neon",
         "orchestrator": {
-          "planner": "Gemini 4 Neon (Medium)",
-          "executor": "Gemini 4 Hydrogen (Medium)"
+          "planner": "Gemini Neon (Medium)",
+          "executor": "Gemini Helium (Medium)"
         },
         "quota_group": "Gemini Models"
       },
-      "orchestrator-neon-high-hydrogen-high": {
-        "label": "Orchestrator: Neon High + Hydrogen High",
+      "orchestrator-neon-high-helium-high": {
+        "label": "Orchestrator: Neon High + Helium High",
         "model": "gemini-pro-orchestrator-neon",
         "orchestrator": {
-          "planner": "Gemini 4 Neon (High)",
-          "executor": "Gemini 4 Hydrogen (High)"
+          "planner": "Gemini Neon (High)",
+          "executor": "Gemini Helium (High)"
         },
         "quota_group": "Gemini Models"
       },
@@ -46,23 +46,32 @@
         },
         "quota_group": "Claude and GPT models"
       },
-      "orchestrator-carbon-high-hydrogen-high": {
-        "label": "Orchestrator: Carbon High + Hydrogen High",
+      "orchestrator-carbon-high-helium-high": {
+        "label": "Orchestrator: Carbon High + Helium High",
         "model": "gemini-pro-orchestrator-neon",
         "orchestrator": {
-          "planner": "Gemini 4 Carbon (High)",
-          "executor": "Gemini 4 Hydrogen (High)"
+          "planner": "Gemini Carbon (High)",
+          "executor": "Gemini Helium (High)"
+        },
+        "quota_group": "Gemini Models"
+      },
+      "orchestrator-neon-medium-hydrogen-medium": {
+        "label": "Orchestrator: Neon Medium + Hydrogen Medium",
+        "model": "gemini-pro-orchestrator-neon",
+        "orchestrator": {
+          "planner": "Gemini Neon (Medium)",
+          "executor": "Gemini Hydrogen (Medium)"
         },
         "quota_group": "Gemini Models"
       },
       "gemini-4-neon-high": {
-        "label": "Gemini 4 Neon (High)",
+        "label": "Gemini Neon (High)",
         "model": "gemini-4-neon-high",
         "quota_group": "Gemini Models"
       },
-      "gemini-4-hydrogen-high": {
-        "label": "Gemini 4 Hydrogen (High)",
-        "model": "gemini-4-hydrogen-high",
+      "gemini-helium-high": {
+        "label": "Gemini Helium (High)",
+        "model": "gemini-helium-high",
         "quota_group": "Gemini Models"
       },
       "claude-opus-5-5-high": {
