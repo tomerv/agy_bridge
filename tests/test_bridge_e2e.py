@@ -757,7 +757,7 @@ class BridgeEndToEndTest(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(invocations[0]["has_tg_token"])
             self.assertEqual(
                 invocations[0]["settings"],
-                {"orchestrator": {"planner": "Gemini 4 Neon (Medium)", "executor": "Gemini 4 Hydrogen (Medium)"}},
+                {"orchestrator": {"planner": "Gemini Neon (Medium)", "executor": "Gemini Helium (Medium)"}},
             )
 
             # /usage sends immediate status placeholder and edits it in place (omits auto-selection footer)
@@ -814,13 +814,13 @@ class BridgeEndToEndTest(unittest.IsolatedAsyncioTestCase):
                 str(raw_edit["payload"].get("text", "")),
             )
 
-            # New topic 42 healthy quota -> Neon Medium + Hydrogen Medium; shared AGENTS.md symlinked
+            # New topic 42 healthy quota -> Neon Medium + Helium Medium; shared AGENTS.md symlinked
             self.tg_mock.clear_calls()
             self.tg_mock.push_update(
                 self._msg(None, thread_id=42, extra={"forum_topic_created": {"name": "Coding", "icon_color": 7322096}})
             )
             await self._wait_until(
-                lambda: any("Orchestrator: Neon Medium + Hydrogen Medium" in str(c["payload"].get("text", "")) for c in self.tg_mock.calls_for("sendMessage"))
+                lambda: any("Orchestrator: Neon Medium + Helium Medium" in str(c["payload"].get("text", "")) for c in self.tg_mock.calls_for("sendMessage"))
             )
             self.assertTrue((self.ws_dir / "topic_42" / "AGENTS.md").is_symlink())
 
@@ -1436,8 +1436,8 @@ class BridgeEndToEndTest(unittest.IsolatedAsyncioTestCase):
             json.dumps(
                 {
                     "orchestrator": {
-                        "planner": "Gemini 4 Neon (Medium)",
-                        "executor": "Gemini 4 Hydrogen (Medium)",
+                        "planner": "Gemini Neon (Medium)",
+                        "executor": "Gemini Helium (Medium)",
                     }
                 }
             ),
@@ -1634,8 +1634,8 @@ class BridgeEndToEndTest(unittest.IsolatedAsyncioTestCase):
             json.dumps(
                 {
                     "orchestrator": {
-                        "planner": "Gemini 4 Neon (Medium)",
-                        "executor": "Gemini 4 Hydrogen (Medium)",
+                        "planner": "Gemini Neon (Medium)",
+                        "executor": "Gemini Helium (Medium)",
                     }
                 }
             ),
@@ -1725,8 +1725,8 @@ class BridgeEndToEndTest(unittest.IsolatedAsyncioTestCase):
             json.dumps(
                 {
                     "orchestrator": {
-                        "planner": "Gemini 4 Neon (Medium)",
-                        "executor": "Gemini 4 Hydrogen (Medium)",
+                        "planner": "Gemini Neon (Medium)",
+                        "executor": "Gemini Helium (Medium)",
                     }
                 }
             ),

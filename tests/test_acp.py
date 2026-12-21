@@ -563,8 +563,8 @@ class AcpClientTest(unittest.IsolatedAsyncioTestCase):
             json.dumps(
                 {
                     "orchestrator": {
-                        "planner": "Gemini 4 Neon (Medium)",
-                        "executor": "Gemini 4 Hydrogen (Medium)",
+                        "planner": "Gemini Neon (Medium)",
+                        "executor": "Gemini Helium (Medium)",
                     }
                 }
             ),
@@ -582,7 +582,7 @@ class AcpClientTest(unittest.IsolatedAsyncioTestCase):
                 "default orch",
                 self.ws1,
                 1,
-                model_spec=presets["orchestrator-neon-medium-hydrogen-medium"],
+                model_spec=presets["orchestrator-neon-medium-helium-medium"],
             )
             self.assertTrue(r1.final_text.startswith("ACP:"))
 

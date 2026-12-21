@@ -259,7 +259,7 @@ class FormattersAndModelsTest(unittest.TestCase):
         cfg = self._cfg(threshold=20.0)
         healthy = {"groups": [{"name": "Gemini Models", "five_hour_pct": 25.0, "weekly_pct": 90.0}]}
         spec, reason = select_default_model_from_usage(cfg, healthy)
-        self.assertEqual(spec["preset"], "orchestrator-neon-medium-hydrogen-medium")
+        self.assertEqual(spec["preset"], "orchestrator-neon-medium-helium-medium")
         self.assertIsNone(reason)
 
         low_5h = {"groups": [{"name": "Gemini Models", "five_hour_pct": 19.0, "weekly_pct": 90.0}]}
@@ -420,7 +420,7 @@ class FormattersAndModelsTest(unittest.TestCase):
 
         cfg = self._cfg(threshold=20.0)
         spec, reason = select_default_model_from_usage(cfg, usage)
-        self.assertEqual(spec["preset"], "orchestrator-neon-medium-hydrogen-medium")
+        self.assertEqual(spec["preset"], "orchestrator-neon-medium-helium-medium")
         self.assertIsNone(reason)
 
         self.assertIsNone(find_depleted_quota(usage, {"quota_group": "Gemini Models"}))
