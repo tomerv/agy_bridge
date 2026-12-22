@@ -22,6 +22,7 @@ from agy_bridge.telegram.formatters import (  # noqa: E402
     format_cost_html,
     format_cost_model_name,
     format_duration_str,
+    format_pending_reactions_context,
     format_reboot_notice_html,
     format_relative_reset,
     format_reset_time,
@@ -804,6 +805,33 @@ class FormattersAndModelsTest(unittest.TestCase):
         self.assertIn(
             "• <b>Last turn:</b> $0.958 (19:22:45–19:25:27 · 2m 42s · 3.48M tok — Gemini 4 Neon $0.191 + Gemini 4 Hydrogen $0.768)",
             multi_min_html,
+        )
+
+    def test_format_pending_reactions_context(self) -> None:
+        self.assertEqual(format_pending_reactions_context([]), "")
+        rendered = format_pending_reactions_context(
+            [
+                {"message_id": 10, "emoji": "👍", "action": "added", "sender": "bot", "preview": "Done"},
+                {"message_id": 10, "emoji": "🔥", "action": "added", "sender": "bot", "preview": "Done"},
+                {"message_id": 11, "emoji": "😂", "action": "removed", "sender": "bot (bridge)", "preview": "Status"},
+                {"message_id": 12, "emoji": "👍", "action": "removed", "sender": "user", "preview": "Note"},
+                {"message_id": 12, "emoji": "❤", "action": "added", "sender": "user", "preview": "Note"},
+                {"message_id": 13, "emoji": "🎉", "action": "added", "sender": None, "preview": None},
+                {"message_id": 14, "emoji": "😢", "action": "removed", "sender": None, "preview": None},
+                {"message_id": 15, "emoji": "👎", "action": "removed", "sender": None, "preview": None},
+                {"message_id": 15, "emoji": "👍", "action": "added", "sender": None, "preview": None},
+            ]
+        )
+        self.assertEqual(
+            rendered.splitlines(),
+            [
+                '[User reacted with 👍 🔥 to bot message (#10): "Done"]',
+                '[User removed 😂 reaction from bot (bridge) message (#11): "Status"]',
+                '[User changed reaction on user message (#12) (removed 👍, added ❤): "Note"]',
+                "[User reacted with 🎉 to unrecorded message #13 (message content not in bridge log — do not assume which message it was)]",
+                "[User removed 😢 reaction from unrecorded message #14 (message content not in bridge log — do not assume which message it was)]",
+                "[User changed reaction on unrecorded message #15 (removed 👎, added 👍; message content not in bridge log — do not assume which message it was)]",
+            ],
         )
 
 

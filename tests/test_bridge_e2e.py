@@ -1217,15 +1217,17 @@ class BridgeEndToEndTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(invocations[1]["conv_in"], "conv-topic_42")
             self.assertIn("Mid-turn message sent by user", invocations[1]["prompt"])
 
-            # 3. Emoji reaction on a recorded bot message in topic 42 routes back to topic 42.
+            # 3. Emoji reactions buffer passively in SQLite without invoking agy or replying.
             bot_msgs = [
                 c for c in self.tg_mock.calls_for("sendMessage")
                 if "mid-turn steer note" in str(c["payload"].get("text", ""))
             ]
             reacted_msg_id = int(bot_msgs[-1]["message_id"])
+            inv_path = self.ws_dir / "topic_42" / "agy_invocations.jsonl"
+            inv_count_before = len(inv_path.read_text(encoding="utf-8").splitlines())
             self.tg_mock.clear_calls()
 
-            # Unauthorized reaction rejected
+            # Unauthorized reaction rejected and not buffered
             self.tg_mock.push_update(
                 {
                     "update_id": self._next_update_id(),
@@ -1239,21 +1241,7 @@ class BridgeEndToEndTest(unittest.IsolatedAsyncioTestCase):
                     },
                 }
             )
-            # Pure removal ignored
-            self.tg_mock.push_update(
-                {
-                    "update_id": self._next_update_id(),
-                    "message_reaction": {
-                        "chat": {"id": -10022222, "type": "supergroup", "is_forum": True},
-                        "message_id": reacted_msg_id,
-                        "user": {"id": 11111, "is_bot": False, "first_name": "User"},
-                        "date": int(time.time()),
-                        "old_reaction": [{"type": "emoji", "emoji": "👍"}],
-                        "new_reaction": [],
-                    },
-                }
-            )
-            # Valid added reaction routes to topic 42
+            # Valid added reaction buffers in topic 42 without starting a turn
             self.tg_mock.push_update(
                 {
                     "update_id": self._next_update_id(),
@@ -1269,13 +1257,51 @@ class BridgeEndToEndTest(unittest.IsolatedAsyncioTestCase):
             )
             await self._wait_until(
                 lambda: any(
-                    "User reacted with 👍 to bot message" in str(c["payload"].get("text", ""))
-                    and c["payload"].get("message_thread_id") == 42
-                    for c in self.tg_mock.calls_for("sendMessage")
+                    r["message_id"] == reacted_msg_id and r["emoji"] == "👍" and r["action"] == "added"
+                    for r in bridge.store.list_pending_reactions(42)
                 )
             )
+            # Adding 😂 then immediately removing 😂 cancels cleanly
+            self.tg_mock.push_update(
+                {
+                    "update_id": self._next_update_id(),
+                    "message_reaction": {
+                        "chat": {"id": -10022222, "type": "supergroup", "is_forum": True},
+                        "message_id": reacted_msg_id,
+                        "user": {"id": 11111, "is_bot": False, "first_name": "User"},
+                        "date": int(time.time()),
+                        "old_reaction": [{"type": "emoji", "emoji": "👍"}],
+                        "new_reaction": [{"type": "emoji", "emoji": "👍"}, {"type": "emoji", "emoji": "😂"}],
+                    },
+                }
+            )
+            self.tg_mock.push_update(
+                {
+                    "update_id": self._next_update_id(),
+                    "message_reaction": {
+                        "chat": {"id": -10022222, "type": "supergroup", "is_forum": True},
+                        "message_id": reacted_msg_id,
+                        "user": {"id": 11111, "is_bot": False, "first_name": "User"},
+                        "date": int(time.time()),
+                        "old_reaction": [{"type": "emoji", "emoji": "👍"}, {"type": "emoji", "emoji": "😂"}],
+                        "new_reaction": [{"type": "emoji", "emoji": "👍"}],
+                    },
+                }
+            )
+            await self._wait_until(
+                lambda: all(r["emoji"] != "😂" for r in bridge.store.list_pending_reactions(42))
+                and len(bridge.store.list_pending_reactions(42)) == 1
+                and bridge.store.get_meta("last_update_id") is not None
+            )
+            # Confirm no unauthorized reaction stored and no agy turn / reply triggered
+            self.assertEqual(
+                [(r["message_id"], r["emoji"], r["action"]) for r in bridge.store.list_pending_reactions(42)],
+                [(reacted_msg_id, "👍", "added")],
+            )
+            self.assertEqual(len(inv_path.read_text(encoding="utf-8").splitlines()), inv_count_before)
+            self.assertEqual(self.tg_mock.calls_for("sendMessage"), [])
 
-            # 4. Reaction to a bridge command reply (/status) also knows exact message & topic
+            # 4. Reaction to a bridge command reply (/status) also buffers without invoking agy
             self.tg_mock.clear_calls()
             self.tg_mock.push_update(self._msg("/status", thread_id=42))
             await self._wait_until(
@@ -1305,12 +1331,89 @@ class BridgeEndToEndTest(unittest.IsolatedAsyncioTestCase):
             )
             await self._wait_until(
                 lambda: any(
-                    "User reacted with 🔥 to bot (bridge) message" in str(c["payload"].get("text", ""))
-                    and "Topic 42" in str(c["payload"].get("text", ""))
+                    r["message_id"] == status_msg_id and r["emoji"] == "🔥" and r["action"] == "added"
+                    for r in bridge.store.list_pending_reactions(42)
+                )
+            )
+            self.assertEqual(len(inv_path.read_text(encoding="utf-8").splitlines()), inv_count_before)
+            self.assertEqual(self.tg_mock.calls_for("sendMessage"), [])
+
+            # 5. Next user message drains both buffered reactions in ONE agy turn
+            self.tg_mock.clear_calls()
+            self.tg_mock.push_update(self._msg("follow up after reactions", thread_id=42))
+            await self._wait_until(
+                lambda: any(
+                    "follow up after reactions" in str(c["payload"].get("text", ""))
+                    and "User reacted with 👍 to bot message" in str(c["payload"].get("text", ""))
+                    and "User reacted with 🔥 to bot (bridge) message" in str(c["payload"].get("text", ""))
                     and c["payload"].get("message_thread_id") == 42
                     for c in self.tg_mock.calls_for("sendMessage")
                 )
             )
+            self.assertEqual(len(inv_path.read_text(encoding="utf-8").splitlines()), inv_count_before + 1)
+            self.assertEqual(bridge.store.list_pending_reactions(42), [])
+
+            # 6. Removing an already-delivered reaction buffers passively and attaches to next turn
+            self.tg_mock.clear_calls()
+            self.tg_mock.push_update(
+                {
+                    "update_id": self._next_update_id(),
+                    "message_reaction": {
+                        "chat": {"id": -10022222, "type": "supergroup", "is_forum": True},
+                        "message_id": reacted_msg_id,
+                        "user": {"id": 11111, "is_bot": False, "first_name": "User"},
+                        "date": int(time.time()),
+                        "old_reaction": [{"type": "emoji", "emoji": "👍"}],
+                        "new_reaction": [],
+                    },
+                }
+            )
+            await self._wait_until(
+                lambda: any(
+                    r["message_id"] == reacted_msg_id and r["emoji"] == "👍" and r["action"] == "removed"
+                    for r in bridge.store.list_pending_reactions(42)
+                )
+            )
+            self.assertEqual(len(inv_path.read_text(encoding="utf-8").splitlines()), inv_count_before + 1)
+            self.assertEqual(self.tg_mock.calls_for("sendMessage"), [])
+
+            self.tg_mock.clear_calls()
+            self.tg_mock.push_update(self._msg("second follow up", thread_id=42))
+            await self._wait_until(
+                lambda: any(
+                    "second follow up" in str(c["payload"].get("text", ""))
+                    and "User removed 👍 reaction from bot message" in str(c["payload"].get("text", ""))
+                    and c["payload"].get("message_thread_id") == 42
+                    for c in self.tg_mock.calls_for("sendMessage")
+                )
+            )
+            self.assertEqual(len(inv_path.read_text(encoding="utf-8").splitlines()), inv_count_before + 2)
+            self.assertEqual(bridge.store.list_pending_reactions(42), [])
+
+            # 7. /new clears pending reactions for the discarded conversation
+            self.tg_mock.push_update(
+                {
+                    "update_id": self._next_update_id(),
+                    "message_reaction": {
+                        "chat": {"id": -10022222, "type": "supergroup", "is_forum": True},
+                        "message_id": reacted_msg_id,
+                        "user": {"id": 11111, "is_bot": False, "first_name": "User"},
+                        "date": int(time.time()),
+                        "old_reaction": [],
+                        "new_reaction": [{"type": "emoji", "emoji": "⭐"}],
+                    },
+                }
+            )
+            await self._wait_until(lambda: len(bridge.store.list_pending_reactions(42)) == 1)
+            self.tg_mock.clear_calls()
+            self.tg_mock.push_update(self._msg("/new", thread_id=42))
+            await self._wait_until(
+                lambda: any(
+                    "Started a fresh conversation" in str(c["payload"].get("text", ""))
+                    for c in self.tg_mock.calls_for("sendMessage")
+                )
+            )
+            self.assertEqual(bridge.store.list_pending_reactions(42), [])
         finally:
             await bridge.stop()
             task.cancel()

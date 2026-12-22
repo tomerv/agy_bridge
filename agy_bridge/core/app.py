@@ -56,6 +56,7 @@ from agy_bridge.telegram.commands import BOT_COMMANDS, BridgeCommandsMixin
 from agy_bridge.telegram.context import TelegramContextMixin
 from agy_bridge.telegram.formatters import (
     extract_inline_runtime_error,
+    format_pending_reactions_context,
     format_reboot_notice_html,
     format_turn_error_markdown,
     read_boot_id,
@@ -1116,6 +1117,8 @@ class AgyBridge(
                     old_conv = (self.store.get_topic(state.thread_id) or {}).get("conversation_id")
                     await self.runner.close_session(old_conv)
                     await self._dismiss_topic_question(state.thread_id)
+                    self._pending_topic_notes.pop(state.thread_id, None)
+                    self.store.clear_pending_reactions(state.thread_id)
                     self.store.clear_conversation_id(state.thread_id)
                     self._log_action("cmd_new_executed", tid=state.thread_id, old_conv=old_conv)
                     await self._send_html(
@@ -1230,6 +1233,32 @@ class AgyBridge(
                     else:
                         combined_source_msgs = []
                         combined_text_prefix = None
+                    pending_reactions = self.store.pop_pending_reactions(state.thread_id)
+                    if pending_reactions:
+                        rx_block = format_pending_reactions_context(pending_reactions)
+                        if rx_block:
+                            combined_prompt = (
+                                f"{rx_block}\n\n{combined_prompt}"
+                                if combined_prompt
+                                else rx_block
+                            )
+                            if raw_prompt is not None:
+                                raw_prompt = (
+                                    f"{rx_block}\n\n{raw_prompt}"
+                                    if raw_prompt
+                                    else rx_block
+                                )
+                            if combined_source_msgs and combined_text_prefix is None:
+                                prev_mc = str(
+                                    combined_source_msgs[0].get("meta_context") or ""
+                                ).strip()
+                                combined_source_msgs[0]["meta_context"] = (
+                                    f"{rx_block}\n{prev_mc}" if prev_mc else rx_block
+                                )
+                            elif combined_text_prefix is not None:
+                                combined_text_prefix = (
+                                    f"{rx_block}\n\n{combined_text_prefix}"
+                                )
                     await self._execute_agy_turn(
                         state,
                         combined_prompt,

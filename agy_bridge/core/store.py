@@ -13,6 +13,7 @@ from typing import Any
 
 MAX_MESSAGES_PER_TOPIC = 5000
 MAX_FULL_TEXT_CHARS = 4096
+MAX_PENDING_REACTIONS_PER_TOPIC = 25
 
 _MESSAGE_EXTRA_COLUMNS: tuple[tuple[str, str], ...] = (
     ("kind", "TEXT"),
@@ -154,6 +155,18 @@ class SessionStore:
             CREATE INDEX IF NOT EXISTS idx_turn_costs_finished ON turn_costs (finished_at);
             CREATE INDEX IF NOT EXISTS idx_turn_costs_thread_finished ON turn_costs (thread_id, finished_at);
             CREATE INDEX IF NOT EXISTS idx_turn_costs_conv ON turn_costs (conversation_id);
+
+            CREATE TABLE IF NOT EXISTS pending_reactions (
+                thread_id INTEGER NOT NULL,
+                message_id INTEGER NOT NULL,
+                emoji TEXT NOT NULL,
+                action TEXT NOT NULL,
+                sender TEXT,
+                preview TEXT,
+                updated_at REAL NOT NULL,
+                PRIMARY KEY (thread_id, message_id, emoji)
+            );
+            CREATE INDEX IF NOT EXISTS idx_pending_reactions_thread ON pending_reactions (thread_id, updated_at);
             """
         )
         cols = {
@@ -1472,3 +1485,129 @@ class SessionStore:
             "by_model": self._parse_by_model_json(row["by_model_json"]),
             "finished_at": float(row["finished_at"]),
         }
+
+    def record_reaction_change(
+        self,
+        thread_id: int,
+        message_id: int,
+        *,
+        added: Sequence[str] = (),
+        removed: Sequence[str] = (),
+        sender: str | None = None,
+        preview: str | None = None,
+        updated_at: float | None = None,
+    ) -> dict[str, int]:
+        """Buffer emoji reaction additions/removals for a topic, cancelling opposite pending actions."""
+        raw_added = list(dict.fromkeys(e for e in added if isinstance(e, str) and e))
+        raw_removed = list(dict.fromkeys(e for e in removed if isinstance(e, str) and e))
+        both = set(raw_added) & set(raw_removed)
+        added_list = [e for e in raw_added if e not in both]
+        removed_list = [e for e in raw_removed if e not in both]
+        if not added_list and not removed_list:
+            return {"stored": 0, "cancelled": 0}
+
+        tid = int(thread_id)
+        mid = int(message_id)
+        base_ts = float(updated_at) if updated_at is not None else time.time()
+        stored = 0
+        cancelled = 0
+        seq_idx = 0
+
+        with self._lock:
+            for action, emojis in (("removed", removed_list), ("added", added_list)):
+                for emoji in emojis:
+                    row = self._conn.execute(
+                        """
+                        SELECT action FROM pending_reactions
+                        WHERE thread_id = ? AND message_id = ? AND emoji = ?
+                        """,
+                        (tid, mid, emoji),
+                    ).fetchone()
+                    if row is not None and str(row["action"]) != action:
+                        self._conn.execute(
+                            """
+                            DELETE FROM pending_reactions
+                            WHERE thread_id = ? AND message_id = ? AND emoji = ?
+                            """,
+                            (tid, mid, emoji),
+                        )
+                        cancelled += 1
+                    else:
+                        ts = base_ts + (seq_idx * 1e-6)
+                        self._conn.execute(
+                            """
+                            INSERT INTO pending_reactions (
+                                thread_id, message_id, emoji, action, sender, preview, updated_at
+                            )
+                            VALUES (?, ?, ?, ?, ?, ?, ?)
+                            ON CONFLICT(thread_id, message_id, emoji) DO UPDATE SET
+                                action = excluded.action,
+                                sender = COALESCE(excluded.sender, pending_reactions.sender),
+                                preview = COALESCE(excluded.preview, pending_reactions.preview),
+                                updated_at = excluded.updated_at
+                            """,
+                            (tid, mid, emoji, action, sender, preview, ts),
+                        )
+                        stored += 1
+                    seq_idx += 1
+
+            self._conn.execute(
+                """
+                DELETE FROM pending_reactions
+                WHERE thread_id = ? AND rowid NOT IN (
+                    SELECT rowid FROM pending_reactions
+                    WHERE thread_id = ?
+                    ORDER BY updated_at DESC, rowid DESC
+                    LIMIT ?
+                )
+                """,
+                (tid, tid, MAX_PENDING_REACTIONS_PER_TOPIC),
+            )
+            self._conn.commit()
+        return {"stored": stored, "cancelled": cancelled}
+
+    def list_pending_reactions(self, thread_id: int) -> list[dict[str, Any]]:
+        """Return buffered emoji reaction changes for a topic in chronological order."""
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT thread_id, message_id, emoji, action, sender, preview, updated_at
+                FROM pending_reactions
+                WHERE thread_id = ?
+                ORDER BY updated_at ASC, rowid ASC
+                """,
+                (int(thread_id),),
+            ).fetchall()
+        return [
+            {
+                "thread_id": int(r["thread_id"]),
+                "message_id": int(r["message_id"]),
+                "emoji": str(r["emoji"]),
+                "action": str(r["action"]),
+                "sender": str(r["sender"]) if r["sender"] is not None else None,
+                "preview": str(r["preview"]) if r["preview"] is not None else None,
+                "updated_at": float(r["updated_at"]),
+            }
+            for r in rows
+        ]
+
+    def pop_pending_reactions(self, thread_id: int) -> list[dict[str, Any]]:
+        """Atomically fetch and clear all buffered emoji reactions for a topic."""
+        tid = int(thread_id)
+        with self._lock:
+            items = self.list_pending_reactions(tid)
+            if items:
+                self._conn.execute(
+                    "DELETE FROM pending_reactions WHERE thread_id = ?", (tid,)
+                )
+                self._conn.commit()
+            return items
+
+    def clear_pending_reactions(self, thread_id: int) -> int:
+        """Delete all buffered emoji reactions for a topic and return the count removed."""
+        with self._lock:
+            cur = self._conn.execute(
+                "DELETE FROM pending_reactions WHERE thread_id = ?", (int(thread_id),)
+            )
+            self._conn.commit()
+            return int(cur.rowcount or 0)

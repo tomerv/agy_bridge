@@ -489,7 +489,12 @@ class BridgeStatusTraceTest(unittest.IsolatedAsyncioTestCase):
                         bridge, "_enqueue_prompt", new=mock.AsyncMock()
                     ) as eq_mock:
                         await bridge._on_message_reaction(upd_rx, None)  # type: ignore[arg-type]
-                        eq_mock.assert_awaited_once()
+                        eq_mock.assert_not_awaited()
+                    pending_rx = bridge.store.list_pending_reactions(42)
+                    self.assertEqual(len(pending_rx), 1)
+                    self.assertEqual(pending_rx[0]["message_id"], 201)
+                    self.assertEqual(pending_rx[0]["emoji"], "👍")
+                    self.assertEqual(pending_rx[0]["action"], "added")
 
                     async def _ipc_call(payload: dict[str, object]) -> dict[str, object]:
                         reader, writer = await asyncio.open_unix_connection(

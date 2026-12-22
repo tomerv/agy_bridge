@@ -17,7 +17,11 @@ from _test_logging import configure_test_logging  # noqa: E402
 
 configure_test_logging()
 
-from agy_bridge.core.store import MAX_MESSAGES_PER_TOPIC, SessionStore  # noqa: E402
+from agy_bridge.core.store import (  # noqa: E402
+    MAX_MESSAGES_PER_TOPIC,
+    MAX_PENDING_REACTIONS_PER_TOPIC,
+    SessionStore,
+)
 
 
 class StoreTest(unittest.TestCase):
@@ -593,6 +597,85 @@ class StoreTest(unittest.TestCase):
                 self.assertFalse(latest_t1["estimated"])
                 self.assertEqual(len(latest_t1["by_model"]), 2)
                 self.assertIsNone(store.get_latest_turn_cost(thread_id=999))
+            finally:
+                store.close()
+
+    def test_pending_reactions_reconciliation_persistence_and_cap(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            db_path = Path(td) / "sessions.db"
+            store = SessionStore(db_path)
+            try:
+                res_add = store.record_reaction_change(
+                    42, 100, added=["👍"], sender="bot", preview="First reply", updated_at=10.0
+                )
+                self.assertEqual(res_add, {"stored": 1, "cancelled": 0})
+            finally:
+                store.close()
+
+            # Persists across reopening DB
+            store = SessionStore(db_path)
+            try:
+                rows = store.list_pending_reactions(42)
+                self.assertEqual(len(rows), 1)
+                self.assertEqual(rows[0]["emoji"], "👍")
+                self.assertEqual(rows[0]["action"], "added")
+                self.assertEqual(rows[0]["sender"], "bot")
+                self.assertEqual(rows[0]["preview"], "First reply")
+
+                # Add then remove same emoji cancels cleanly
+                store.record_reaction_change(
+                    42, 101, added=["😂"], sender="bot", preview="Joke", updated_at=11.0
+                )
+                res_cancel = store.record_reaction_change(
+                    42, 101, removed=["😂"], sender="bot", preview="Joke", updated_at=12.0
+                )
+                self.assertEqual(res_cancel, {"stored": 0, "cancelled": 1})
+
+                # Swap 👍 -> ❤ while 👍 is pending cancels 👍 and stores ❤
+                res_swap = store.record_reaction_change(
+                    42, 100, added=["❤"], removed=["👍"], sender="bot", preview="First reply", updated_at=13.0
+                )
+                self.assertEqual(res_swap, {"stored": 1, "cancelled": 1})
+                rows = store.list_pending_reactions(42)
+                self.assertEqual([(r["message_id"], r["emoji"], r["action"]) for r in rows], [(100, "❤", "added")])
+
+                # Same emoji in both added & removed is a no-op
+                self.assertEqual(
+                    store.record_reaction_change(42, 100, added=["🔥"], removed=["🔥"]),
+                    {"stored": 0, "cancelled": 0},
+                )
+
+                # Pop returns rows and empties DB; subsequent remove of delivered ❤ is stored; re-add cancels removal
+                popped = store.pop_pending_reactions(42)
+                self.assertEqual(len(popped), 1)
+                self.assertEqual(store.list_pending_reactions(42), [])
+                res_rem = store.record_reaction_change(
+                    42, 100, removed=["❤"], sender="bot", preview="First reply", updated_at=14.0
+                )
+                self.assertEqual(res_rem, {"stored": 1, "cancelled": 0})
+                self.assertEqual(store.list_pending_reactions(42)[0]["action"], "removed")
+                res_readd = store.record_reaction_change(
+                    42, 100, added=["❤"], sender="bot", preview="First reply", updated_at=15.0
+                )
+                self.assertEqual(res_readd, {"stored": 0, "cancelled": 1})
+                self.assertEqual(store.list_pending_reactions(42), [])
+
+                # clear_pending_reactions only clears target topic
+                store.record_reaction_change(42, 200, added=["👍"], sender="bot", preview="A", updated_at=16.0)
+                store.record_reaction_change(99, 201, added=["🔥"], sender="bot", preview="B", updated_at=17.0)
+                self.assertEqual(store.clear_pending_reactions(42), 1)
+                self.assertEqual(store.list_pending_reactions(42), [])
+                self.assertEqual(len(store.list_pending_reactions(99)), 1)
+
+                # Per-topic cap trims oldest rows
+                for i in range(MAX_PENDING_REACTIONS_PER_TOPIC + 5):
+                    store.record_reaction_change(
+                        42, 300 + i, added=["👍"], sender="bot", preview=f"m{i}", updated_at=100.0 + i
+                    )
+                capped = store.list_pending_reactions(42)
+                self.assertEqual(len(capped), MAX_PENDING_REACTIONS_PER_TOPIC)
+                self.assertEqual(capped[0]["message_id"], 305)
+                self.assertEqual(capped[-1]["message_id"], 300 + MAX_PENDING_REACTIONS_PER_TOPIC + 4)
             finally:
                 store.close()
 

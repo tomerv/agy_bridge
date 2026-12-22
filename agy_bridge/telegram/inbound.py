@@ -501,31 +501,50 @@ class BridgeInboundMixin:
             )
             return
 
-        old_keys = {k for r in (mr.old_reaction or ()) if (k := self._reaction_key(r))}
-        added = [
-            k
-            for r in (mr.new_reaction or ())
-            if (k := self._reaction_key(r)) and k not in old_keys
+        old_keys_list = [
+            k for r in (mr.old_reaction or ()) if (k := self._reaction_key(r))
         ]
-        if not added:
+        new_keys_list = [
+            k for r in (mr.new_reaction or ()) if (k := self._reaction_key(r))
+        ]
+        old_keys = set(old_keys_list)
+        new_keys = set(new_keys_list)
+        added = [k for k in new_keys_list if k not in old_keys]
+        removed = [k for k in old_keys_list if k not in new_keys]
+        if not added and not removed:
             return
 
         ref = self.store.get_message_ref(mr.message_id)
         if ref is not None:
             thread_id = self.workspaces.normalize_thread_id(ref["thread_id"])
-            prompt = f'[User reacted with {" ".join(added)} to {ref["sender"]} message (#{mr.message_id}): "{ref["preview"]}"]'
+            sender: str | None = str(ref["sender"])
+            preview: str | None = str(ref["preview"])
         else:
             thread_id = GENERAL_THREAD_ID
-            prompt = f'[User reacted with {" ".join(added)} to unrecorded message #{mr.message_id} (message content not in bridge log — do not assume which message it was)]'
+            sender = None
+            preview = None
 
         self._ensure_topic_provisioned(thread_id)
-        self._log_action(
-            "message_reaction",
-            tid=thread_id,
-            msg_id=mr.message_id,
-            added=" ".join(added),
+        res = self.store.record_reaction_change(
+            thread_id,
+            mr.message_id,
+            added=added,
+            removed=removed,
+            sender=sender,
+            preview=preview,
         )
-        await self._enqueue_prompt(thread_id, prompt)
+        log_fields: dict[str, Any] = {
+            "tid": thread_id,
+            "msg_id": mr.message_id,
+            "mode": "buffered",
+            "stored": res["stored"],
+            "cancelled": res["cancelled"],
+        }
+        if added:
+            log_fields["added"] = " ".join(added)
+        if removed:
+            log_fields["removed"] = " ".join(removed)
+        self._log_action("message_reaction", **log_fields)
 
     async def _on_poll_answer(
         self, update: Update, context: ContextTypes.DEFAULT_TYPE

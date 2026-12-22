@@ -928,3 +928,76 @@ def format_turn_error_markdown(status: str, error: str) -> str:
     else:
         return msg
     return f"{msg}\n\n{hint}"
+
+
+def format_pending_reactions_context(reactions: Sequence[dict[str, Any]]) -> str:
+    """Format buffered emoji reaction additions/removals as bracketed prompt context."""
+    if not reactions:
+        return ""
+    grouped: dict[int, dict[str, Any]] = {}
+    for item in reactions:
+        raw_mid = item.get("message_id")
+        if raw_mid is None:
+            continue
+        mid = int(raw_mid)
+        emoji = str(item.get("emoji") or "")
+        action = str(item.get("action") or "")
+        if not emoji or action not in ("added", "removed"):
+            continue
+        bucket = grouped.get(mid)
+        if bucket is None:
+            bucket = {
+                "sender": None,
+                "preview": None,
+                "added": [],
+                "removed": [],
+            }
+            grouped[mid] = bucket
+        raw_sender = item.get("sender")
+        if raw_sender is not None and not bucket["sender"]:
+            bucket["sender"] = str(raw_sender)
+        raw_preview = item.get("preview")
+        if raw_preview is not None and bucket["preview"] is None:
+            bucket["preview"] = str(raw_preview)
+        target = bucket[action]
+        if emoji not in target:
+            target.append(emoji)
+
+    lines: list[str] = []
+    for mid, bucket in grouped.items():
+        added: list[str] = bucket["added"]
+        removed: list[str] = bucket["removed"]
+        sender: str | None = bucket["sender"]
+        preview: str = bucket["preview"] if bucket["preview"] is not None else ""
+        if sender is not None:
+            if added and removed:
+                lines.append(
+                    f'[User changed reaction on {sender} message (#{mid}) '
+                    f'(removed {" ".join(removed)}, added {" ".join(added)}): "{preview}"]'
+                )
+            elif added:
+                lines.append(
+                    f'[User reacted with {" ".join(added)} to {sender} message (#{mid}): "{preview}"]'
+                )
+            elif removed:
+                lines.append(
+                    f'[User removed {" ".join(removed)} reaction from {sender} message (#{mid}): "{preview}"]'
+                )
+        else:
+            if added and removed:
+                lines.append(
+                    f'[User changed reaction on unrecorded message #{mid} '
+                    f'(removed {" ".join(removed)}, added {" ".join(added)}; '
+                    f'message content not in bridge log — do not assume which message it was)]'
+                )
+            elif added:
+                lines.append(
+                    f'[User reacted with {" ".join(added)} to unrecorded message #{mid} '
+                    f'(message content not in bridge log — do not assume which message it was)]'
+                )
+            elif removed:
+                lines.append(
+                    f'[User removed {" ".join(removed)} reaction from unrecorded message #{mid} '
+                    f'(message content not in bridge log — do not assume which message it was)]'
+                )
+    return "\n".join(lines)
