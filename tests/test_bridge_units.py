@@ -2188,6 +2188,89 @@ class DeliverFinalMessageTest(unittest.IsolatedAsyncioTestCase):
             )
             self.assertIn("Estimated API Cost — Past 7d", sent_html[-1])
 
+    async def test_quota_hold_defaults_auto_resume_and_respects_manual_disarm_and_cap(self) -> None:
+        from agy_bridge.agy.runner import AgyTurnResult
+        from agy_bridge.core.topic_state import QueueItem, _queue_item_from_dict
+
+        # QueueItem and deserialization default quota_auto_resume=True while preserving explicit False
+        self.assertTrue(QueueItem(kind="prompt", thread_id=42, text="hi").quota_auto_resume)
+        deser_default = _queue_item_from_dict(42, {"kind": "prompt", "text": "hi"})
+        deser_false = _queue_item_from_dict(
+            42, {"kind": "prompt", "text": "hi", "quota_auto_resume": False}
+        )
+        assert deser_default is not None and deser_false is not None
+        self.assertTrue(deser_default.quota_auto_resume)
+        self.assertFalse(deser_false.quota_auto_resume)
+
+        self.bridge._ensure_topic_provisioned(42, label="Quota")
+        self.bridge.store.set_topic_model(
+            42, {"model": "gemini-helium-low", "label": "Gemini Helium Low"}
+        )
+        quota_res = AgyTurnResult(
+            conversation_id="conv-q",
+            final_text="⚠ Individual quota reached. Resets in 2m.",
+            status="SUCCESS",
+            duration_seconds=1.0,
+            total_tokens=0,
+            error=None,
+            cancelled=False,
+            exit_code=0,
+        )
+        sent_html: list[str] = []
+
+        async def _capture_html(tid: int, text: str, **kwargs: object) -> SimpleNamespace:
+            sent_html.append(text)
+            return SimpleNamespace(message_id=900 + len(sent_html))
+
+        state = self.bridge._get_topic_state(42)
+        with (
+            mock.patch.object(self.bridge.runner, "run_turn", new=mock.AsyncMock(return_value=quota_res)),
+            mock.patch.object(
+                self.bridge,
+                "_check_quota_exceeded",
+                new=mock.AsyncMock(return_value=("⚠ Individual quota reached.", time.time() + 120.0)),
+            ),
+            mock.patch.object(self.bridge, "_send_html", side_effect=_capture_html),
+            mock.patch("agy_bridge.core.app._TurnStatusUpdater.on_progress", new=mock.AsyncMock()),
+            mock.patch("agy_bridge.core.app._TurnStatusUpdater.stop", new=mock.AsyncMock()),
+        ):
+            # 1. Fresh turn hitting quota defaults to auto_resume=True and arms a timer
+            await self.bridge._execute_agy_turn(state, "hi", "🧠 Thinking...", "(empty)", False)
+            hold = self.bridge.store.get_quota_hold(42)
+            assert hold is not None
+            self.assertTrue(hold["auto_resume"])
+            self.assertIn(42, self.bridge._quota_timers)
+            self.bridge._cancel_quota_timer(42)
+
+            # 2. Explicitly disarmed hold (quota_auto_resume=False) stays False on retry
+            await self.bridge._execute_agy_turn(
+                state, "hi", "🧠 Thinking...", "(empty)", False, quota_auto_resume=False
+            )
+            hold_off = self.bridge.store.get_quota_hold(42)
+            assert hold_off is not None
+            self.assertFalse(hold_off["auto_resume"])
+            self.assertNotIn(42, self.bridge._quota_timers)
+
+            # 3. Retry cap still stops auto-resume and warns the user
+            await self.bridge._execute_agy_turn(
+                state,
+                "hi",
+                "🧠 Thinking...",
+                "(empty)",
+                False,
+                quota_auto_resume=True,
+                quota_retry_count=MAX_AUTO_RESUME_ATTEMPTS,
+            )
+            hold_cap = self.bridge.store.get_quota_hold(42)
+            assert hold_cap is not None
+            self.assertFalse(hold_cap["auto_resume"])
+            self.assertNotIn(42, self.bridge._quota_timers)
+            self.assertIn("Automatic retries stopped after reaching the retry limit", sent_html[-1])
+
+        if state.worker_task is not None and not state.worker_task.done():
+            state.worker_task.cancel()
+            await asyncio.gather(state.worker_task, return_exceptions=True)
+
 
 class CollectDiskUsageTest(unittest.TestCase):
     def test_filters_dedupes_sorts_and_handles_errors(self) -> None:

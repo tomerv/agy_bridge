@@ -1232,7 +1232,7 @@ class AgyBridge(
                     combined_prompt = _join_prompt_parts([it.text for it in active_items])
                     resume_count = max(it.resume_count for it in active_items)
                     resumed = any(it.resumed for it in active_items)
-                    quota_auto_resume = any(
+                    quota_auto_resume = all(
                         it.quota_auto_resume for it in active_items
                     )
                     quota_retry_count = max(
@@ -1341,7 +1341,7 @@ class AgyBridge(
         turn_kind: str = "prompt",
         resume_count: int = 0,
         raw_prompt: str | None = None,
-        quota_auto_resume: bool = False,
+        quota_auto_resume: bool = True,
         quota_retry_count: int = 0,
         source_msgs: list[dict[str, Any]] | None = None,
         text_prefix: str | None = None,

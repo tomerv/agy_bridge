@@ -2079,7 +2079,7 @@ class BridgeEndToEndTest(unittest.IsolatedAsyncioTestCase):
             ws61 = bridge._ensure_topic_provisioned(61)
             bridge.store.set_topic_model(61, bridge.config.preset_spec(bridge.config.default_preset))
             (ws61 / "quota_hit.flag").write_text("1", encoding="utf-8")
-            (ws61 / "quota_0.flag").write_text(str(time.time() + 1.4), encoding="utf-8")
+            (ws61 / "quota_0.flag").write_text(str(time.time() + 2.5), encoding="utf-8")
 
             hold_msg_upd = self._msg("QUOTA_HIT build widget", thread_id=61)
             hold_msg_id = hold_msg_upd["message"]["message_id"]
@@ -2095,7 +2095,7 @@ class BridgeEndToEndTest(unittest.IsolatedAsyncioTestCase):
             hold = bridge.store.get_quota_hold(61)
             self.assertIsNotNone(hold)
             assert hold is not None
-            self.assertFalse(hold["auto_resume"])
+            self.assertTrue(hold["auto_resume"])
 
             q_calls = [
                 c
@@ -2106,14 +2106,14 @@ class BridgeEndToEndTest(unittest.IsolatedAsyncioTestCase):
             ]
             quota_msg_id = int(q_calls[-1]["message_id"])
             quota_card_text = str(q_calls[-1]["payload"].get("text", ""))
-            self.assertIn("schedule", quota_card_text.lower())
-            self.assertIn("/resume", quota_card_text)
+            self.assertIn("auto-resume scheduled", quota_card_text)
+            self.assertIn("Will automatically resume", quota_card_text)
             cb_data = [
                 btn["callback_data"]
                 for row in q_calls[-1]["payload"]["reply_markup"]["inline_keyboard"]
                 for btn in row
             ]
-            self.assertEqual(cb_data, ["qr:schedule:61"])
+            self.assertEqual(cb_data, ["qr:unschedule:61"])
 
             # Editing the paused held prompt updates it in place instead of queueing an edit notice.
             self.tg_mock.push_update(
@@ -2174,7 +2174,43 @@ class BridgeEndToEndTest(unittest.IsolatedAsyncioTestCase):
             ]
             self.assertEqual(len(inv_before), 1)
 
-            # Tap inline button to schedule optional auto-resume.
+            # Tap inline button to cancel default auto-resume, then re-enable it.
+            self.tg_mock.push_update(
+                {
+                    "update_id": self._next_update_id(),
+                    "callback_query": {
+                        "id": "cb_qr_unsched_61",
+                        "from": {"id": 11111, "is_bot": False, "first_name": "User"},
+                        "message": {
+                            "message_id": quota_msg_id,
+                            "message_thread_id": 61,
+                            "date": int(time.time()),
+                            "chat": {"id": -10022222, "type": "supergroup", "is_forum": True},
+                        },
+                        "data": "qr:unschedule:61",
+                        "chat_instance": "1",
+                    },
+                }
+            )
+            await self._wait_until(
+                lambda: not bool((bridge.store.get_quota_hold(61) or {}).get("auto_resume"))
+                and any(
+                    c["payload"].get("callback_query_id") == "cb_qr_unsched_61"
+                    and c["payload"].get("text") == "Scheduled auto-resume cancelled."
+                    for c in self.tg_mock.calls_for("answerCallbackQuery")
+                )
+                and any(
+                    c["payload"].get("message_id") == quota_msg_id
+                    and "auto-resume scheduled" not in str(c["payload"].get("text", ""))
+                    and [
+                        btn["callback_data"]
+                        for row in (c["payload"].get("reply_markup") or {}).get("inline_keyboard", [])
+                        for btn in row
+                    ]
+                    == ["qr:schedule:61"]
+                    for c in self.tg_mock.calls_for("editMessageText")
+                )
+            )
             self.tg_mock.push_update(
                 {
                     "update_id": self._next_update_id(),
@@ -2280,32 +2316,13 @@ class BridgeEndToEndTest(unittest.IsolatedAsyncioTestCase):
             )
             hold62 = bridge.store.get_quota_hold(62)
             assert hold62 is not None
+            self.assertTrue(bool(hold62["auto_resume"]))
             q62_msg_id = int(hold62["notice_msg_id"])
             self.tg_mock.push_update(self._msg("wait for manual resume", thread_id=62))
             await self._wait_until(
                 lambda: len(bridge.store.list_topic_queues().get(62, [])) == 1
             )
-            # Schedule auto-resume, then run /stop (without `all`) -> unschedules without discarding queue.
-            self.tg_mock.push_update(
-                {
-                    "update_id": self._next_update_id(),
-                    "callback_query": {
-                        "id": "cb_qr_sched_62",
-                        "from": {"id": 11111, "is_bot": False, "first_name": "User"},
-                        "message": {
-                            "message_id": q62_msg_id,
-                            "message_thread_id": 62,
-                            "date": int(time.time()),
-                            "chat": {"id": -10022222, "type": "supergroup", "is_forum": True},
-                        },
-                        "data": "qr:schedule:62",
-                        "chat_instance": "1",
-                    },
-                }
-            )
-            await self._wait_until(
-                lambda: bool((bridge.store.get_quota_hold(62) or {}).get("auto_resume"))
-            )
+            # Auto-resume is enabled by default; /stop (without `all`) unschedules without discarding queue.
             self.tg_mock.push_update(self._msg("/stop", thread_id=62))
             await self._wait_until(
                 lambda: any(

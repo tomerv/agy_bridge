@@ -160,7 +160,7 @@ class QueueItem:
     steered: bool = False
     resume_count: int = 0
     resumed: bool = False
-    quota_auto_resume: bool = False
+    quota_auto_resume: bool = True
     quota_retry_count: int = 0
     raw_prompt: str | None = None
     source_msgs: list[dict[str, Any]] = field(default_factory=list)
@@ -211,7 +211,7 @@ def _queue_item_from_dict(
         steered=bool(raw.get("steered")),
         resume_count=int(raw.get("resume_count") or 0),
         resumed=bool(raw.get("resumed")),
-        quota_auto_resume=bool(raw.get("quota_auto_resume")),
+        quota_auto_resume=bool(raw.get("quota_auto_resume", True)),
         quota_retry_count=int(raw.get("quota_retry_count") or 0),
         raw_prompt=raw.get("raw_prompt"),
         source_msgs=source_msgs,

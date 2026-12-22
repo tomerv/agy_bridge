@@ -631,7 +631,7 @@ class QuotaHoldMixin:
                 f"Resets in {self._format_wait_short(reset_in_seconds)}."
             ),
             reset_at=time.time() + reset_in_seconds,
-            auto_resume=False,
+            auto_resume=True,
             retry_count=0,
         )
         hold = self.store.get_quota_hold(tid)

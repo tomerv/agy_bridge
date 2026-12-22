@@ -286,7 +286,7 @@ class BridgeCommandsMixin:
                         "steered": False,
                         "resume_count": 0,
                         "resumed": False,
-                        "quota_auto_resume": False,
+                        "quota_auto_resume": True,
                         "quota_retry_count": 0,
                         "raw_prompt": None,
                         "source_msgs": [dict(m) for m in compact_source_msgs],
