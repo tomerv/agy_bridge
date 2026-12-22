@@ -2021,6 +2021,173 @@ class DeliverFinalMessageTest(unittest.IsolatedAsyncioTestCase):
         self.assertAlmostEqual(latest["total_usd"], 0.0135, places=6)
         self.assertEqual(latest["total_tokens"], 5000)
 
+    async def test_reply_cmd_cost_exact_links_timestamp_and_states(self) -> None:
+        from datetime import datetime, timezone
+        from agy_bridge.agy.runner import AgyTurnResult
+
+        self.bridge._ensure_topic_provisioned(42, label="Synth")
+        self.bridge.store.set_conversation_id(42, "conv-synth")
+        self.bridge.store.set_topic_model(
+            42, {"model": "gemini-helium-low", "label": "Gemini Helium Low"}
+        )
+
+        # Seed a user source message
+        self.bridge.store.record_message(
+            500, 42, "user", "make a sound", kind="text", full_text="make a sound"
+        )
+        outbox_file = self.bridge.workspaces.ensure_workspace(42) / "outbox" / "note.txt"
+        outbox_file.parent.mkdir(parents=True, exist_ok=True)
+        outbox_file.write_text("hello", encoding="utf-8")
+
+        next_mid = iter(range(501, 520))
+
+        async def _fake_send(*args: object, **kwargs: object) -> SimpleNamespace:
+            return SimpleNamespace(message_id=next(next_mid), date=datetime.now(timezone.utc), text="chunk")
+
+        async def _fake_send_artifact(bot: object, chat_id: int, tid: int, path: Path, on_sent: object = None, **kwargs: object) -> str:
+            msg = SimpleNamespace(message_id=next(next_mid), date=datetime.now(timezone.utc))
+            if callable(on_sent):
+                on_sent(msg)
+            return "document"
+
+        async def _fake_run_turn(*, on_mid_turn_text: object = None, **kwargs: object) -> AgyTurnResult:
+            if callable(on_mid_turn_text):
+                await on_mid_turn_text("working update")
+            return AgyTurnResult(
+                conversation_id="conv-synth",
+                final_text="A" * 4000 + "\n\n" + "B" * 200,
+                status="SUCCESS",
+                duration_seconds=3.5,
+                total_tokens=10_000,
+                error=None,
+                cancelled=False,
+                exit_code=0,
+                model="gemini-helium-low",
+                token_usage={"input": 8_000, "cache_read": 0, "output": 2_000, "thinking": 0, "total": 10_000},
+                cost_usd={
+                    "pricing_model": "gemini-helium",
+                    "input_usd": 0.012,
+                    "cache_read_usd": 0.0,
+                    "output_usd": 0.015,
+                    "thinking_usd": 0.0,
+                    "total_usd": 0.027,
+                    "estimated": False,
+                    "by_model": [
+                        {"model": "gemini-helium", "steps": 1, "input": 8_000, "cache_read": 0, "output": 2_000, "total": 10_000, "input_usd": 0.012, "cache_read_usd": 0.0, "output_usd": 0.015, "total_usd": 0.027}
+                    ],
+                },
+            )
+
+        with (
+            mock.patch.object(self.bridge.runner, "run_turn", new=_fake_run_turn),
+            mock.patch("agy_bridge.core.app.send_message_safe", new=_fake_send),
+            mock.patch("agy_bridge.core.app.send_artifact_safe", new=_fake_send_artifact),
+            mock.patch("agy_bridge.core.app._TurnStatusUpdater.on_progress", new=mock.AsyncMock()),
+            mock.patch("agy_bridge.core.app._TurnStatusUpdater.stop", new=mock.AsyncMock()),
+        ):
+            await self.bridge._execute_agy_turn(
+                self.bridge._get_topic_state(42),
+                "make a sound",
+                "🧠 Thinking...",
+                "(empty)",
+                True,
+                source_msgs=[{"msg_id": 500}],
+            )
+            latest = self.bridge.store.get_latest_turn_cost(thread_id=42)
+            assert latest is not None
+            tc_id = latest["id"]
+            # Verify outbox artifact linking too via direct helper
+            await self.bridge._dispatch_outbox_artifacts(42, [outbox_file], turn_cost_id=tc_id)
+
+        for mid in (500, 501, 502, 503, 504):
+            ref = self.bridge.store.get_message_ref(mid)
+            assert ref is not None
+            self.assertEqual(ref["turn_cost_id"], tc_id, f"msg {mid} not linked")
+
+        # Verify /on_cmd_cost routing: exact reply, timestamp reply, not_a_turn, in_progress, root reply, reply + 7d
+        sent_html: list[str] = []
+
+        async def _capture_html(tid: int, text: str, **kwargs: object) -> None:
+            sent_html.append(text)
+
+        def _make_update(mid: int, reply_to: object = None, args: list[str] | None = None) -> SimpleNamespace:
+            msg = SimpleNamespace(
+                message_id=mid,
+                message_thread_id=42,
+                text="/cost" + ((" " + " ".join(args)) if args else ""),
+                caption=None,
+                reply_to_message=reply_to,
+                forum_topic_created=None,
+                date=datetime.now(timezone.utc),
+            )
+            return SimpleNamespace(
+                update_id=mid,
+                effective_user=SimpleNamespace(id=self.bridge.config.allowed_user_id),
+                effective_chat=SimpleNamespace(id=self.bridge.config.allowed_chat_id),
+                effective_message=msg,
+            )
+
+        with (
+            mock.patch.object(self.bridge, "_send_html", side_effect=_capture_html),
+            mock.patch.object(self.bridge, "_check_auth", return_value=True),
+        ):
+            ctx_empty = SimpleNamespace(args=[])
+            ctx_7d = SimpleNamespace(args=["7d"])
+
+            # 1. Exact linked reply
+            await self.bridge._on_cmd_cost(
+                _make_update(600, reply_to=SimpleNamespace(message_id=502, forum_topic_created=None, text="reply", date=datetime.now(timezone.utc))),
+                ctx_empty,
+            )
+            self.assertIn("<b>💰 Turn Cost — Synth</b>", sent_html[-1])
+            self.assertNotIn("Matched by timestamp", sent_html[-1])
+
+            # 2. Historical unlinked message matched by timestamp
+            hist_ts = latest["finished_at"] - 1.0
+            self.bridge.store.record_message(550, 42, "bot", "old chunk", kind="text", full_text="old chunk", sent_at=hist_ts)
+            self.bridge.store._conn.execute("UPDATE messages SET created_at = ? WHERE message_id = 550", (hist_ts,))
+            self.bridge.store._conn.commit()
+            await self.bridge._on_cmd_cost(
+                _make_update(601, reply_to=SimpleNamespace(message_id=550, forum_topic_created=None, text="old chunk", date=datetime.now(timezone.utc))),
+                ctx_empty,
+            )
+            self.assertIn("Matched by timestamp", sent_html[-1])
+
+            # 3. Bridge notice -> not_a_turn
+            self.bridge.store.record_message(551, 42, "bot (bridge)", "status", kind="text", full_text="status")
+            await self.bridge._on_cmd_cost(
+                _make_update(602, reply_to=SimpleNamespace(message_id=551, forum_topic_created=None, text="status", date=datetime.now(timezone.utc))),
+                ctx_empty,
+            )
+            self.assertIn("not part of an agent turn", sent_html[-1])
+
+            # 4. In-progress turn message
+            st = self.bridge._get_topic_state(42)
+            st.turn_busy = True
+            st.active_source_msg_ids = {552}
+            self.bridge.store.record_message(552, 42, "user", "running now", kind="text", full_text="running now")
+            await self.bridge._on_cmd_cost(
+                _make_update(603, reply_to=SimpleNamespace(message_id=552, forum_topic_created=None, text="running now", date=datetime.now(timezone.utc))),
+                ctx_empty,
+            )
+            self.assertIn("still in progress", sent_html[-1])
+            st.turn_busy = False
+            st.active_source_msg_ids.clear()
+
+            # 5. Forum topic root reply is ignored -> window summary
+            await self.bridge._on_cmd_cost(
+                _make_update(604, reply_to=SimpleNamespace(message_id=42, forum_topic_created=object(), text=None, date=datetime.now(timezone.utc))),
+                ctx_empty,
+            )
+            self.assertIn("Estimated API Cost — Past 24h", sent_html[-1])
+
+            # 6. Reply with explicit arg -> window summary
+            await self.bridge._on_cmd_cost(
+                _make_update(605, reply_to=SimpleNamespace(message_id=502, forum_topic_created=None, text="reply", date=datetime.now(timezone.utc))),
+                ctx_7d,
+            )
+            self.assertIn("Estimated API Cost — Past 7d", sent_html[-1])
+
 
 class CollectDiskUsageTest(unittest.TestCase):
     def test_filters_dedupes_sorts_and_handles_errors(self) -> None:

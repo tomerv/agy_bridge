@@ -679,6 +679,143 @@ class StoreTest(unittest.TestCase):
             finally:
                 store.close()
 
+    def test_turn_cost_linking_and_timestamp_resolution(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            db_path = Path(td) / "sessions.db"
+            store = SessionStore(db_path)
+            try:
+                store.upsert_topic(10, "/ws/t10", label="Test")
+
+                def _add_msg(
+                    mid: int,
+                    sender: str,
+                    preview: str,
+                    created_at: float,
+                    *,
+                    turn_cost_id: int | None = None,
+                ) -> None:
+                    store.record_message(
+                        mid,
+                        10,
+                        sender,
+                        preview,
+                        kind="text",
+                        full_text=preview,
+                        sent_at=created_at,
+                        turn_cost_id=turn_cost_id,
+                    )
+                    store._conn.execute(
+                        "UPDATE messages SET created_at = ? WHERE message_id = ?",
+                        (created_at, mid),
+                    )
+                    store._conn.commit()
+
+                # Turn 1: [1000..1020] prompt
+                t1 = store.record_turn_cost(
+                    thread_id=10,
+                    conversation_id="c1",
+                    kind="prompt",
+                    model="gemini-4-neon",
+                    status="SUCCESS",
+                    duration_s=20.0,
+                    total_tokens=100_000,
+                    token_usage={"input": 80_000, "cache_read": 10_000, "output": 10_000, "thinking": 0, "total": 100_000},
+                    cost_usd={"pricing_model": "gemini-4-neon", "input_usd": 0.24, "cache_read_usd": 0.0015, "output_usd": 0.15, "thinking_usd": 0.0, "total_usd": 0.3915, "estimated": False},
+                    finished_at=1020.0,
+                )
+                assert t1 is not None
+                # Turn 2: [1040..1070] compact (20s gap after Turn 1)
+                t2 = store.record_turn_cost(
+                    thread_id=10,
+                    conversation_id="c1",
+                    kind="compact",
+                    model="gemini-4-neon",
+                    status="SUCCESS",
+                    duration_s=30.0,
+                    total_tokens=50_000,
+                    token_usage={"input": 40_000, "cache_read": 0, "output": 10_000, "thinking": 0, "total": 50_000},
+                    cost_usd={"pricing_model": "gemini-4-neon", "input_usd": 0.12, "cache_read_usd": 0.0, "output_usd": 0.15, "thinking_usd": 0.0, "total_usd": 0.27, "estimated": False},
+                    finished_at=1070.0,
+                )
+                assert t2 is not None
+                # Turn 3: [1080..1100] prompt (10s after Turn 2)
+                t3 = store.record_turn_cost(
+                    thread_id=10,
+                    conversation_id="c1",
+                    kind="prompt",
+                    model="gemini-helium",
+                    status="SUCCESS",
+                    duration_s=20.0,
+                    total_tokens=20_000,
+                    token_usage={"input": 15_000, "cache_read": 0, "output": 5_000, "thinking": 0, "total": 20_000},
+                    cost_usd={"pricing_model": "gemini-helium", "input_usd": 0.0225, "cache_read_usd": 0.0, "output_usd": 0.0375, "thinking_usd": 0.0, "total_usd": 0.06, "estimated": False},
+                    finished_at=1100.0,
+                )
+                assert t3 is not None
+
+                # Exact linking via record_message + conflict preservation + link_messages_to_turn_cost
+                _add_msg(1, "bot", "exact direct", 5000.0, turn_cost_id=t1)
+                store.record_message(1, 10, "bot", "exact edited", kind="text", full_text="exact edited", edited=True)
+                self.assertEqual((store.get_message_ref(1) or {})["turn_cost_id"], t1)
+                res_exact = store.resolve_turn_cost_for_message(10, 1)
+                self.assertEqual(res_exact["status"], "exact")
+                self.assertEqual(res_exact["turn"]["id"], t1)
+
+                _add_msg(2, "user", "linked user", 900.0)
+                self.assertEqual(store.link_messages_to_turn_cost(t2, [2, 2, -1, 0, True]), 1)
+                got_t2 = store.get_turn_cost_by_id(t2)
+                assert got_t2 is not None
+                self.assertEqual(got_t2["kind"], "compact")
+                self.assertEqual(store.resolve_turn_cost_for_message(10, 2)["status"], "exact")
+                self.assertEqual(store.resolve_turn_cost_for_message(10, 2)["turn"]["id"], t2)
+
+                # Tier 2 timestamp checks
+                _add_msg(10, "user", "prompt within 90s cold start", 950.0)
+                r = store.resolve_turn_cost_for_message(10, 10)
+                self.assertEqual((r["status"], r["turn"]["id"]), ("timestamp", t1))
+
+                _add_msg(11, "bot", "mid-turn update", 1010.0)
+                r = store.resolve_turn_cost_for_message(10, 11)
+                self.assertEqual((r["status"], r["turn"]["id"]), ("timestamp", t1))
+
+                _add_msg(12, "bot", "post-turn artifact within 60s without bleeding into t2", 1035.0)
+                r = store.resolve_turn_cost_for_message(10, 12)
+                self.assertEqual((r["status"], r["turn"]["id"]), ("timestamp", t1))
+
+                _add_msg(13, "user (bridge command)", "/compact@GummyAgyBot", 1038.0)
+                r = store.resolve_turn_cost_for_message(10, 13)
+                self.assertEqual((r["status"], r["turn"]["id"]), ("timestamp", t2))
+
+                _add_msg(14, "user", "queued during active compact", 1055.0)
+                r = store.resolve_turn_cost_for_message(10, 14)
+                self.assertEqual((r["status"], r["turn"]["id"]), ("timestamp", t3))
+
+                _add_msg(15, "bot (ipc)", "inside turn 3", 1090.0)
+                r = store.resolve_turn_cost_for_message(10, 15)
+                self.assertEqual((r["status"], r["turn"]["id"]), ("timestamp", t3))
+
+                _add_msg(16, "bot (ipc)", "standalone alert", 1200.0)
+                self.assertEqual(store.resolve_turn_cost_for_message(10, 16)["status"], "unmatched")
+
+                _add_msg(17, "bot (bridge)", "status card", 1010.0)
+                self.assertEqual(store.resolve_turn_cost_for_message(10, 17)["status"], "not_a_turn")
+
+                _add_msg(18, "user (bridge command)", "/usage@GummyAgyBot", 1010.0)
+                self.assertEqual(store.resolve_turn_cost_for_message(10, 18)["status"], "not_a_turn")
+
+                # Pre-tracking prompt with intervening untracked bot reply stays unmatched
+                _add_msg(19, "user", "old prompt", 920.0)
+                _add_msg(20, "bot", "old reply", 940.0)
+                self.assertEqual(store.resolve_turn_cost_for_message(10, 19)["status"], "unmatched")
+
+                # Unrecorded message fallback uses supplied sent_at/sender
+                r_fb = store.resolve_turn_cost_for_message(
+                    10, 999, fallback_sent_at=1088.0, fallback_sender="bot", fallback_preview="hello"
+                )
+                self.assertEqual((r_fb["status"], r_fb["turn"]["id"]), ("timestamp", t3))
+            finally:
+                store.close()
+
 
 if __name__ == "__main__":
     unittest.main()

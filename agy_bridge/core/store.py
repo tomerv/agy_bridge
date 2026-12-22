@@ -25,6 +25,7 @@ _MESSAGE_EXTRA_COLUMNS: tuple[tuple[str, str], ...] = (
     ("edited_at", "REAL"),
     ("deleted_at", "REAL"),
     ("copied_from_id", "INTEGER"),
+    ("turn_cost_id", "INTEGER"),
 )
 
 
@@ -87,7 +88,8 @@ class SessionStore:
                 sent_at REAL,
                 edited_at REAL,
                 deleted_at REAL,
-                copied_from_id INTEGER
+                copied_from_id INTEGER,
+                turn_cost_id INTEGER
             );
 
             CREATE TABLE IF NOT EXISTS active_turns (
@@ -197,6 +199,9 @@ class SessionStore:
         )
         self._conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_messages_thread_msg ON messages (thread_id, message_id)"
+        )
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_messages_turn_cost ON messages (turn_cost_id)"
         )
         self._conn.commit()
 
@@ -484,6 +489,9 @@ class SessionStore:
             "copied_from_id": (
                 int(row["copied_from_id"]) if row["copied_from_id"] is not None else None
             ),
+            "turn_cost_id": (
+                int(row["turn_cost_id"]) if row["turn_cost_id"] is not None else None
+            ),
         }
 
     def record_message(
@@ -502,6 +510,7 @@ class SessionStore:
         edited: bool = False,
         edited_at: float | None = None,
         copied_from_id: int | None = None,
+        turn_cost_id: int | None = None,
         max_per_topic: int = MAX_MESSAGES_PER_TOPIC,
     ) -> None:
         clean = " ".join(preview.split())[:200]
@@ -522,9 +531,9 @@ class SessionStore:
                 INSERT INTO messages (
                     message_id, thread_id, sender, preview, created_at,
                     kind, filename, full_text, media_group_id, reply_to_message_id,
-                    sent_at, edited_at, deleted_at, copied_from_id
+                    sent_at, edited_at, deleted_at, copied_from_id, turn_cost_id
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)
                 ON CONFLICT(message_id) DO UPDATE SET
                     thread_id = excluded.thread_id,
                     sender = excluded.sender,
@@ -538,7 +547,8 @@ class SessionStore:
                     sent_at = COALESCE(messages.sent_at, excluded.sent_at),
                     edited_at = COALESCE(excluded.edited_at, messages.edited_at),
                     deleted_at = NULL,
-                    copied_from_id = COALESCE(excluded.copied_from_id, messages.copied_from_id)
+                    copied_from_id = COALESCE(excluded.copied_from_id, messages.copied_from_id),
+                    turn_cost_id = COALESCE(excluded.turn_cost_id, messages.turn_cost_id)
                 """,
                 (
                     mid,
@@ -554,6 +564,7 @@ class SessionStore:
                     eff_sent_at,
                     eff_edited_at,
                     copied_from_id,
+                    int(turn_cost_id) if turn_cost_id is not None else None,
                 ),
             )
             self._conn.execute(
@@ -1446,20 +1457,7 @@ class SessionStore:
             "by_model": by_model,
         }
 
-    def get_latest_turn_cost(self, thread_id: int | None = None) -> dict[str, Any] | None:
-        """Return the most recent `turn_costs` record (optionally filtered by topic)."""
-        with self._lock:
-            if thread_id is not None:
-                row = self._conn.execute(
-                    "SELECT * FROM turn_costs WHERE thread_id = ? ORDER BY finished_at DESC, id DESC LIMIT 1",
-                    (int(thread_id),),
-                ).fetchone()
-            else:
-                row = self._conn.execute(
-                    "SELECT * FROM turn_costs ORDER BY finished_at DESC, id DESC LIMIT 1"
-                ).fetchone()
-        if row is None:
-            return None
+    def _row_to_turn_cost(self, row: sqlite3.Row) -> dict[str, Any]:
         return {
             "id": int(row["id"]),
             "thread_id": int(row["thread_id"]),
@@ -1484,6 +1482,250 @@ class SessionStore:
             "estimated": bool(row["estimated"]),
             "by_model": self._parse_by_model_json(row["by_model_json"]),
             "finished_at": float(row["finished_at"]),
+        }
+
+    def get_latest_turn_cost(self, thread_id: int | None = None) -> dict[str, Any] | None:
+        """Return the most recent `turn_costs` record (optionally filtered by topic)."""
+        with self._lock:
+            if thread_id is not None:
+                row = self._conn.execute(
+                    "SELECT * FROM turn_costs WHERE thread_id = ? ORDER BY finished_at DESC, id DESC LIMIT 1",
+                    (int(thread_id),),
+                ).fetchone()
+            else:
+                row = self._conn.execute(
+                    "SELECT * FROM turn_costs ORDER BY finished_at DESC, id DESC LIMIT 1"
+                ).fetchone()
+        if row is None:
+            return None
+        return self._row_to_turn_cost(row)
+
+    def get_turn_cost_by_id(self, turn_cost_id: int) -> dict[str, Any] | None:
+        """Return a specific `turn_costs` record by primary key ID."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM turn_costs WHERE id = ?",
+                (int(turn_cost_id),),
+            ).fetchone()
+        if row is None:
+            return None
+        return self._row_to_turn_cost(row)
+
+    def link_messages_to_turn_cost(
+        self, turn_cost_id: int, message_ids: Sequence[int]
+    ) -> int:
+        """Associate one or more recorded message IDs with a `turn_costs` row."""
+        ids = sorted(
+            {
+                int(mid)
+                for mid in message_ids
+                if not isinstance(mid, bool) and int(mid) > 0
+            }
+        )
+        if not ids:
+            return 0
+        tc_id = int(turn_cost_id)
+        updated = 0
+        with self._lock:
+            for idx in range(0, len(ids), 500):
+                chunk = ids[idx : idx + 500]
+                placeholders = ",".join("?" for _ in chunk)
+                cur = self._conn.execute(
+                    f"UPDATE messages SET turn_cost_id = ? WHERE message_id IN ({placeholders})",
+                    [tc_id, *chunk],
+                )
+                updated += int(cur.rowcount or 0)
+            self._conn.commit()
+        return updated
+
+    def resolve_turn_cost_for_message(
+        self,
+        thread_id: int,
+        message_id: int,
+        *,
+        fallback_sent_at: float | None = None,
+        fallback_sender: str | None = None,
+        fallback_preview: str | None = None,
+    ) -> dict[str, Any]:
+        """Resolve a message to its `turn_costs` record via exact link or timestamp window."""
+        msg_ref = self.get_message_ref(message_id)
+        if msg_ref is not None and msg_ref.get("turn_cost_id") is not None:
+            turn = self.get_turn_cost_by_id(int(msg_ref["turn_cost_id"]))
+            if turn is not None:
+                return {
+                    "status": "exact",
+                    "turn": turn,
+                    "message": msg_ref,
+                    "earliest_turn_at": None,
+                }
+
+        if msg_ref is not None:
+            target_tid = int(msg_ref["thread_id"])
+            sender = str(msg_ref["sender"])
+            preview = str(msg_ref["preview"])
+            msg_ts: float | None = float(msg_ref["created_at"])
+            eff_msg = msg_ref
+        else:
+            target_tid = int(thread_id)
+            sender = str(fallback_sender or "")
+            preview = str(fallback_preview or "")
+            msg_ts = float(fallback_sent_at) if fallback_sent_at is not None else None
+            eff_msg = {
+                "message_id": int(message_id),
+                "thread_id": target_tid,
+                "sender": sender,
+                "preview": preview,
+                "created_at": msg_ts,
+                "sent_at": msg_ts,
+            }
+
+        with self._lock:
+            earliest_row = self._conn.execute(
+                "SELECT MIN(finished_at) AS min_fin FROM turn_costs"
+            ).fetchone()
+        earliest_turn_at = (
+            float(earliest_row["min_fin"])
+            if earliest_row is not None and earliest_row["min_fin"] is not None
+            else None
+        )
+
+        if sender in ("bot (bridge)", "bot (notify)"):
+            return {
+                "status": "not_a_turn",
+                "turn": None,
+                "message": eff_msg,
+                "earliest_turn_at": earliest_turn_at,
+            }
+        if sender == "user (bridge command)":
+            low_preview = preview.strip().lower()
+            cmd_tok = low_preview.split(None, 1)[0] if low_preview else ""
+            if cmd_tok == "/compact" or cmd_tok.startswith("/compact@"):
+                want_kind: str | None = "compact"
+            else:
+                return {
+                    "status": "not_a_turn",
+                    "turn": None,
+                    "message": eff_msg,
+                    "earliest_turn_at": earliest_turn_at,
+                }
+        elif sender == "user":
+            want_kind = "prompt"
+        elif sender in ("bot", "bot (ipc)"):
+            want_kind = None
+        else:
+            return {
+                "status": "not_a_turn",
+                "turn": None,
+                "message": eff_msg,
+                "earliest_turn_at": earliest_turn_at,
+            }
+
+        if msg_ts is None:
+            return {
+                "status": "unmatched",
+                "turn": None,
+                "message": eff_msg,
+                "earliest_turn_at": earliest_turn_at,
+            }
+
+        with self._lock:
+            turn_rows = self._conn.execute(
+                "SELECT * FROM turn_costs WHERE thread_id = ? ORDER BY finished_at ASC, id ASC",
+                (target_tid,),
+            ).fetchall()
+        if not turn_rows:
+            return {
+                "status": "unmatched",
+                "turn": None,
+                "message": eff_msg,
+                "earliest_turn_at": earliest_turn_at,
+            }
+
+        windows: list[tuple[float, float, dict[str, Any]]] = []
+        for row in turn_rows:
+            turn = self._row_to_turn_cost(row)
+            fin = float(turn["finished_at"])
+            dur = max(0.0, float(turn["duration_s"] or 0.0))
+            windows.append((fin - dur, fin, turn))
+
+        matched_turn: dict[str, Any] | None = None
+        if sender == "bot":
+            best_dist: float | None = None
+            for idx, (s, f, turn) in enumerate(windows):
+                next_s = windows[idx + 1][0] if idx + 1 < len(windows) else float("inf")
+                upper = min(f + 60.0, next_s - 0.1)
+                if s - 2.0 <= msg_ts <= upper:
+                    dist = 0.0 if s <= msg_ts <= f else abs(msg_ts - f)
+                    if best_dist is None or dist < best_dist:
+                        best_dist = dist
+                        matched_turn = turn
+        elif sender == "bot (ipc)":
+            for s, f, turn in windows:
+                if s - 1.0 <= msg_ts <= f + 1.0:
+                    matched_turn = turn
+                    break
+        else:
+            for idx, (s, f, turn) in enumerate(windows):
+                if turn["kind"] != want_kind:
+                    continue
+                if msg_ts > s + 2.0:
+                    continue
+                gap = s - msg_ts
+                if gap <= 90.0:
+                    with self._lock:
+                        bot_rows = self._conn.execute(
+                            """
+                            SELECT created_at FROM messages
+                            WHERE thread_id = ? AND sender = 'bot'
+                              AND created_at > ? AND created_at < ?
+                            """,
+                            (target_tid, msg_ts, s - 2.0),
+                        ).fetchall()
+                    has_intervening = False
+                    prev_s, prev_f = (
+                        (windows[idx - 1][0], windows[idx - 1][1])
+                        if idx > 0
+                        else (None, None)
+                    )
+                    for br in bot_rows:
+                        bts = float(br["created_at"])
+                        in_prev = (
+                            prev_s is not None
+                            and prev_f is not None
+                            and (prev_s - 2.0) <= bts <= (prev_f + 60.0)
+                        )
+                        if not in_prev:
+                            has_intervening = True
+                            break
+                    if not has_intervening:
+                        matched_turn = turn
+                        break
+                if idx > 0:
+                    for j in range(idx - 1, -1, -1):
+                        sj, fj, _ = windows[j]
+                        if sj - 2.0 <= msg_ts <= fj + 10.0:
+                            chained = all(
+                                (windows[k + 1][0] - windows[k][1]) <= 90.0
+                                for k in range(j, idx)
+                            )
+                            if chained:
+                                matched_turn = turn
+                            break
+                    if matched_turn is not None:
+                        break
+
+        if matched_turn is not None:
+            return {
+                "status": "timestamp",
+                "turn": matched_turn,
+                "message": eff_msg,
+                "earliest_turn_at": earliest_turn_at,
+            }
+        return {
+            "status": "unmatched",
+            "turn": None,
+            "message": eff_msg,
+            "earliest_turn_at": earliest_turn_at,
         }
 
     def record_reaction_change(

@@ -749,7 +749,140 @@ def format_cost_html(
                 f"  • <b>Last turn:</b> {html.escape(format_turn_spend_inline(last_turn, now=now))}"
             )
 
-    lines.append("\n<i>Views: /cost 24h · /cost 7d · /cost 30d · /cost topic · /cost all</i>")
+    lines.append(
+        "\n<i>Views: /cost 24h · /cost 7d · /cost 30d · /cost topic · /cost all</i>\n"
+        "<i>Tip: reply /cost to any message for that turn's cost</i>"
+    )
+    return "\n".join(lines)
+
+
+def _format_cost_ref_sender(sender: str | None) -> str:
+    s = (sender or "").strip()
+    if s == "user":
+        return "you"
+    if s in ("bot", "bot (ipc)"):
+        return "bot"
+    if s == "user (bridge command)":
+        return "command"
+    return s or "message"
+
+
+def format_turn_cost_html(
+    *,
+    turn: dict[str, Any],
+    topic_label: str,
+    message_ref: dict[str, Any] | None = None,
+    match_source: str = "exact",
+    now: datetime | None = None,
+) -> str:
+    """Render a Telegram HTML cost report for a single turn."""
+    lines = [f"<b>💰 Turn Cost — {html.escape(topic_label)}</b>"]
+    if message_ref is not None and message_ref.get("message_id") is not None:
+        mid = int(message_ref["message_id"])
+        sender_lbl = html.escape(_format_cost_ref_sender(message_ref.get("sender")))
+        raw_prev = " ".join(str(message_ref.get("preview") or "").split())
+        if len(raw_prev) > 70:
+            raw_prev = raw_prev[:69].rstrip() + "…"
+        if raw_prev:
+            lines.append(
+                f"<i>Re: #{mid} ({sender_lbl}): &quot;{html.escape(raw_prev)}&quot;</i>"
+            )
+        else:
+            lines.append(f"<i>Re: #{mid} ({sender_lbl})</i>")
+
+    est = bool(turn.get("estimated"))
+    tot_usd = turn.get("total_usd")
+    min_usd = turn.get("min_usd")
+    max_usd = turn.get("max_usd")
+    if tot_usd is None:
+        usd_str = "n/a"
+        range_suffix = ""
+    else:
+        usd_str = format_usd(float(tot_usd), estimated=est)
+        range_suffix = (
+            f" (range {format_usd(float(min_usd))}–{format_usd(float(max_usd))})"
+            if (
+                est
+                and min_usd is not None
+                and max_usd is not None
+                and float(max_usd) > float(min_usd) + 1e-6
+            )
+            else ""
+        )
+    tot_tok = turn.get("total_tokens")
+    tok_suffix = f" ({format_tokens_short(tot_tok)} tok)" if tot_tok is not None else ""
+    lines.append(f"\n<b>Total:</b> {usd_str}{tok_suffix}{range_suffix}")
+
+    if any(
+        turn.get(k) is not None for k in ("input_usd", "cache_read_usd", "output_usd")
+    ):
+        in_usd = format_usd(float(turn.get("input_usd") or 0.0))
+        cache_usd = format_usd(float(turn.get("cache_read_usd") or 0.0))
+        out_usd = format_usd(float(turn.get("output_usd") or 0.0))
+        think_val = float(turn.get("thinking_usd") or 0.0)
+        think_suffix = f" ({format_usd(think_val)} think)" if think_val > 0 else ""
+        lines.append(
+            f"  • <b>Breakdown:</b> {in_usd} in · {cache_usd} cache · {out_usd} out{think_suffix}"
+        )
+
+    if any(
+        turn.get(k) is not None
+        for k in ("input_tokens", "cache_read_tokens", "output_tokens")
+    ):
+        in_tok = format_tokens_short(turn.get("input_tokens") or 0)
+        cache_tok = format_tokens_short(turn.get("cache_read_tokens") or 0)
+        out_tok = format_tokens_short(turn.get("output_tokens") or 0)
+        think_tok_val = int(turn.get("thinking_tokens") or 0)
+        think_tok_suffix = (
+            f" ({format_tokens_short(think_tok_val)} think)" if think_tok_val > 0 else ""
+        )
+        lines.append(
+            f"  • <b>Tokens:</b> {in_tok} in · {cache_tok} cache · {out_tok} out{think_tok_suffix}"
+        )
+
+    interval = format_turn_interval(
+        turn.get("finished_at"), turn.get("duration_s"), now=now
+    )
+    dur = turn.get("duration_s")
+    if interval and dur is not None:
+        lines.append(
+            f"  • <b>When:</b> {html.escape(interval)} ({html.escape(_format_turn_duration(float(dur)))})"
+        )
+    elif interval:
+        lines.append(f"  • <b>When:</b> {html.escape(interval)}")
+    elif dur is not None:
+        lines.append(
+            f"  • <b>When:</b> {html.escape(_format_turn_duration(float(dur)))}"
+        )
+
+    by_model = turn.get("by_model") or []
+    kind_str = html.escape(str(turn.get("kind") or "prompt"))
+    status_str = html.escape(str(turn.get("status") or "UNKNOWN"))
+    turn_meta = f"{kind_str} · {status_str}"
+    if not by_model:
+        fallback_m = turn.get("pricing_model") or turn.get("model")
+        if fallback_m:
+            turn_meta += f" · {html.escape(format_cost_model_name(str(fallback_m)))}"
+    lines.append(f"  • <b>Turn:</b> {turn_meta}")
+
+    if isinstance(by_model, list) and by_model:
+        lines.append("\n<b>By model</b>")
+        for entry in by_model:
+            if not isinstance(entry, dict):
+                continue
+            m_lbl = html.escape(format_cost_model_name(entry.get("model")))
+            m_usd = format_usd(float(entry.get("total_usd") or 0.0))
+            m_tok = format_tokens_short(entry.get("total") or entry.get("total_tokens") or 0)
+            steps = int(entry.get("steps") or 0)
+            steps_part = (
+                f" · {steps} {'step' if steps == 1 else 'steps'}" if steps > 0 else ""
+            )
+            lines.append(f"  • <b>{m_lbl}:</b> {m_usd} ({m_tok} tok{steps_part})")
+
+    if match_source == "timestamp":
+        lines.append(
+            "\n<i>Matched by timestamp (recorded before exact message linking)</i>"
+        )
     return "\n".join(lines)
 
 

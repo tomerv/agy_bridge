@@ -142,6 +142,7 @@ class AgyBridge(
             workspaces=self.workspaces,
             ensure_topic_fn=self._ensure_topic_provisioned,
             record_sent_artifact_fn=self._record_sent_artifact,
+            record_sent_message_id_fn=self._record_turn_ipc_message_id,
             simulate_quota_hold_fn=self._simulate_quota_hold,
             message_exists_fn=self._message_exists_in_telegram,
             trace=self.trace,
@@ -303,6 +304,11 @@ class AgyBridge(
         if state and state.turn_busy:
             state.sent_artifacts_this_turn.add((file_path, mtime_ns))
 
+    def _record_turn_ipc_message_id(self, thread_id: int, message_id: int) -> None:
+        state = self.topics.get(thread_id)
+        if state and state.turn_busy:
+            state.ipc_msg_ids_this_turn.append(int(message_id))
+
     async def _select_default_model(self) -> tuple[dict[str, Any], str | None]:
         try:
             usage = await self.runner.get_usage()
@@ -425,6 +431,7 @@ class AgyBridge(
         filename: str | None = None,
         full_text: str | None = None,
         edited: bool = False,
+        turn_cost_id: int | None = None,
     ) -> None:
         msg_id = getattr(sent, "message_id", None)
         if isinstance(msg_id, int) and not isinstance(msg_id, bool):
@@ -452,6 +459,7 @@ class AgyBridge(
                 sent_at=meta["sent_at"],
                 edited=edited,
                 edited_at=meta["edited_at"],
+                turn_cost_id=turn_cost_id,
             )
 
     async def _retire_old_status_message(
@@ -957,6 +965,7 @@ class AgyBridge(
         preview: str | None = None,
         parse_mode: str | None = "HTML",
         reply_markup: InlineKeyboardMarkup | None = None,
+        turn_cost_id: int | None = None,
     ) -> int | None:
         """Send a new final message (fresh timestamp) and delete the status message if possible."""
         rec_preview = (
@@ -984,6 +993,7 @@ class AgyBridge(
                 kind="text",
                 full_text=rec_preview,
                 sent_at=sent_meta["sent_at"],
+                turn_cost_id=turn_cost_id,
             )
         self._log_action(
             "final_send",
@@ -999,7 +1009,11 @@ class AgyBridge(
         return out_id
 
     async def _dispatch_outbox_artifacts(
-        self, thread_id: int, artifacts: list[Path]
+        self,
+        thread_id: int,
+        artifacts: list[Path],
+        *,
+        turn_cost_id: int | None = None,
     ) -> None:
         for artifact in artifacts:
             try:
@@ -1015,6 +1029,7 @@ class AgyBridge(
                         f"[file: {p.name}]",
                         kind=infer_artifact_kind(p),
                         filename=p.name,
+                        turn_cost_id=turn_cost_id,
                     ),
                 )
                 try:
@@ -1048,6 +1063,8 @@ class AgyBridge(
         status_msg_id: int | None,
         result: Any,
         new_artifacts: list[Path],
+        *,
+        turn_cost_id: int | None = None,
     ) -> None:
         await self._dismiss_topic_question(tid)
         tok = secrets.token_hex(4)
@@ -1068,7 +1085,11 @@ class AgyBridge(
                 pre_html = markdown_to_telegram_html(pre_chunk)
                 if chunk_idx == 0:
                     await self._deliver_final_message(
-                        tid, status_msg_id, pre_html, preview=pre_chunk
+                        tid,
+                        status_msg_id,
+                        pre_html,
+                        preview=pre_chunk,
+                        turn_cost_id=turn_cost_id,
                     )
                     status_msg_id = None
                 else:
@@ -1079,7 +1100,13 @@ class AgyBridge(
                         pre_html,
                         parse_mode="HTML",
                     )
-                    self._record_sent_message(sent_pre, tid, "bot", pre_chunk)
+                    self._record_sent_message(
+                        sent_pre,
+                        tid,
+                        "bot",
+                        pre_chunk,
+                        turn_cost_id=turn_cost_id,
+                    )
 
         q_markup = question_markup(pq)
         self._questions.register(pq)
@@ -1088,6 +1115,7 @@ class AgyBridge(
             None,
             q_html,
             reply_markup=q_markup,
+            turn_cost_id=turn_cost_id,
         )
         self._log_action(
             "question_sent",
@@ -1097,7 +1125,9 @@ class AgyBridge(
         )
         if status_msg_id is not None:
             await self._retire_old_status_message(status_msg_id)
-        await self._dispatch_outbox_artifacts(tid, new_artifacts)
+        await self._dispatch_outbox_artifacts(
+            tid, new_artifacts, turn_cost_id=turn_cost_id
+        )
 
     async def _topic_worker(self, state: TopicState) -> None:
         from agy_bridge.core.topic_state import _join_prompt_parts
@@ -1155,6 +1185,7 @@ class AgyBridge(
                             ),
                             quota_auto_resume=item.quota_auto_resume,
                             quota_retry_count=item.quota_retry_count,
+                            source_msgs=item.source_msgs,
                         )
                 else:
                     extras = state.queue.drain_leading_prompts()
@@ -1295,6 +1326,9 @@ class AgyBridge(
                 state.active_started_at = None
                 state.pending_cancel = False
                 state.sent_artifacts_this_turn.clear()
+                state.ipc_msg_ids_this_turn.clear()
+                state.active_source_msg_ids.clear()
+                state.active_wall_started_at = None
 
     async def _execute_agy_turn(
         self,
@@ -1314,6 +1348,16 @@ class AgyBridge(
     ) -> None:
         tid = state.thread_id
         state.sent_artifacts_this_turn.clear()
+        state.ipc_msg_ids_this_turn.clear()
+        source_msg_ids = [
+            m["msg_id"]
+            for m in (source_msgs or ())
+            if isinstance(m, dict)
+            and isinstance(m.get("msg_id"), int)
+            and not isinstance(m.get("msg_id"), bool)
+        ]
+        state.active_source_msg_ids = set(source_msg_ids)
+        state.active_wall_started_at = time.time()
         state.steered = False
         state.pending_cancel = False
         state.turn_busy = True
@@ -1322,6 +1366,7 @@ class AgyBridge(
 
         updater = _TurnStatusUpdater(self, state)
         before_snap: dict[Path, tuple[int, int]] = {}
+        mid_turn_msg_ids: list[int] = []
         result: Any = None
         conv_id: str | None = None
         keep_active_turn = False
@@ -1422,6 +1467,7 @@ class AgyBridge(
                         self._record_sent_message(sent, tid, "bot", chunk)
                         if isinstance(getattr(sent, "message_id", None), int):
                             sent_ids.append(sent.message_id)
+                    mid_turn_msg_ids.extend(sent_ids)
                     self._log_action(
                         "mid_turn_send",
                         tid=tid,
@@ -1509,8 +1555,9 @@ class AgyBridge(
                 has_questions=bool(result.pending_questions),
                 error=result.error,
             )
+            turn_cost_id: int | None = None
             try:
-                self.store.record_turn_cost(
+                turn_cost_id = self.store.record_turn_cost(
                     thread_id=tid,
                     conversation_id=result.conversation_id or conv_id,
                     kind=turn_kind,
@@ -1525,6 +1572,16 @@ class AgyBridge(
                     token_usage=getattr(result, "token_usage", None),
                     cost_usd=result_cost,
                 )
+                if turn_cost_id is not None:
+                    pre_link_ids = [
+                        *source_msg_ids,
+                        *mid_turn_msg_ids,
+                        *state.ipc_msg_ids_this_turn,
+                    ]
+                    if pre_link_ids:
+                        self.store.link_messages_to_turn_cost(
+                            turn_cost_id, pre_link_ids
+                        )
             except Exception as exc:
                 LOGGER.warning(
                     "Failed persisting turn cost for topic %s: %s",
@@ -1621,7 +1678,13 @@ class AgyBridge(
             )
 
             if not result.cancelled and result.pending_questions:
-                await self._deliver_question_turn(tid, status_msg_id, result, new_artifacts)
+                await self._deliver_question_turn(
+                    tid,
+                    status_msg_id,
+                    result,
+                    new_artifacts,
+                    turn_cost_id=turn_cost_id,
+                )
                 return
 
             if (
@@ -1652,6 +1715,7 @@ class AgyBridge(
                 status_msg_id,
                 markdown_to_telegram_html(chunks[0]),
                 preview=chunks[0],
+                turn_cost_id=turn_cost_id,
             )
 
             for extra_chunk in chunks[1:]:
@@ -1662,13 +1726,24 @@ class AgyBridge(
                     markdown_to_telegram_html(extra_chunk),
                     parse_mode="HTML",
                 )
-                self._record_sent_message(sent_extra, tid, "bot", extra_chunk)
+                self._record_sent_message(
+                    sent_extra,
+                    tid,
+                    "bot",
+                    extra_chunk,
+                    turn_cost_id=turn_cost_id,
+                )
 
-            await self._dispatch_outbox_artifacts(tid, new_artifacts)
+            await self._dispatch_outbox_artifacts(
+                tid, new_artifacts, turn_cost_id=turn_cost_id
+            )
         except asyncio.CancelledError:
             keep_active_turn = True
             raise
         finally:
+            state.ipc_msg_ids_this_turn.clear()
+            state.active_source_msg_ids.clear()
+            state.active_wall_started_at = None
             if not keep_active_turn and not self._stop_event.is_set():
                 self.store.clear_active_turn(tid)
 

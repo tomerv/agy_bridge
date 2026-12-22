@@ -309,6 +309,9 @@ class TopicState:
     carried_steered: bool | None = None
     pending_outbox_snap: dict[Path, tuple[int, int]] | None = None
     sent_artifacts_this_turn: set[tuple[Path, int]] = field(default_factory=set)
+    ipc_msg_ids_this_turn: list[int] = field(default_factory=list)
+    active_source_msg_ids: set[int] = field(default_factory=set)
+    active_wall_started_at: float | None = None
 
 
 @dataclass

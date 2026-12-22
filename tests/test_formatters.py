@@ -29,6 +29,7 @@ from agy_bridge.telegram.formatters import (  # noqa: E402
     format_size,
     format_status_html,
     format_tokens_short,
+    format_turn_cost_html,
     format_turn_error_markdown,
     format_turn_interval,
     format_usage_html,
@@ -833,6 +834,73 @@ class FormattersAndModelsTest(unittest.TestCase):
                 "[User changed reaction on unrecorded message #15 (removed 👎, added 👍; message content not in bridge log — do not assume which message it was)]",
             ],
         )
+
+    def test_format_turn_cost_html(self) -> None:
+        tz = timezone.utc
+        ref = datetime(2026, 12, 22, 10, 0, 0, tzinfo=tz)
+        fin_ts = datetime(2026, 12, 22, 9, 15, 1, tzinfo=tz).timestamp()
+
+        exact_html = format_turn_cost_html(
+            turn={
+                "kind": "prompt",
+                "status": "SUCCESS",
+                "duration_s": 145.0,
+                "finished_at": fin_ts,
+                "total_tokens": 350_000,
+                "input_tokens": 50_000,
+                "cache_read_tokens": 290_000,
+                "output_tokens": 10_000,
+                "thinking_tokens": 2_500,
+                "input_usd": 0.15,
+                "cache_read_usd": 0.04,
+                "output_usd": 0.15,
+                "thinking_usd": 0.0375,
+                "total_usd": 0.34,
+                "estimated": False,
+                "by_model": [
+                    {"model": "gemini-4-neon", "steps": 1, "total": 100_000, "total_usd": 0.19},
+                    {"model": "gemini-helium", "steps": 3, "total": 250_000, "total_usd": 0.15},
+                ],
+            },
+            topic_label="General",
+            message_ref={"message_id": 42, "sender": "user", "preview": "Run tests & check <logs>"},
+            match_source="exact",
+            now=ref,
+        )
+        self.assertIn("<b>💰 Turn Cost — General</b>", exact_html)
+        self.assertIn('<i>Re: #42 (you): &quot;Run tests &amp; check &lt;logs&gt;&quot;</i>', exact_html)
+        self.assertIn("<b>Total:</b> $0.340 (350K tok)", exact_html)
+        self.assertIn("• <b>Breakdown:</b> $0.150 in · $0.040 cache · $0.150 out ($0.037 think)", exact_html)
+        self.assertIn("• <b>Tokens:</b> 50.0K in · 290K cache · 10.0K out (2.5K think)", exact_html)
+        self.assertIn("• <b>When:</b> 09:12:36–09:15:01 (2m 25s)", exact_html)
+        self.assertIn("• <b>Turn:</b> prompt · SUCCESS", exact_html)
+        self.assertIn("• <b>Gemini 4 Neon:</b> $0.190 (100K tok · 1 step)", exact_html)
+        self.assertIn("• <b>Gemini Helium:</b> $0.150 (250K tok · 3 steps)", exact_html)
+        self.assertNotIn("Matched by timestamp", exact_html)
+
+        ts_html = format_turn_cost_html(
+            turn={
+                "kind": "compact",
+                "status": "ERROR",
+                "duration_s": None,
+                "finished_at": None,
+                "total_tokens": None,
+                "total_usd": 0.25,
+                "min_usd": 0.18,
+                "max_usd": 0.32,
+                "estimated": True,
+                "pricing_model": "gemini-4-neon",
+                "by_model": [],
+            },
+            topic_label="News",
+            message_ref={"message_id": 99, "sender": "bot", "preview": ""},
+            match_source="timestamp",
+            now=ref,
+        )
+        self.assertIn("<i>Re: #99 (bot)</i>", ts_html)
+        self.assertIn("<b>Total:</b> ~$0.250 (range $0.180–$0.320)", ts_html)
+        self.assertIn("• <b>Turn:</b> compact · ERROR · Gemini 4 Neon", ts_html)
+        self.assertIn("<i>Matched by timestamp (recorded before exact message linking)</i>", ts_html)
 
 
 if __name__ == "__main__":

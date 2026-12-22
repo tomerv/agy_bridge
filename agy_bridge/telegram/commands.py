@@ -24,6 +24,7 @@ from agy_bridge.telegram.formatters import (
     format_duration_str,
     format_size,
     format_status_html,
+    format_turn_cost_html,
     format_usage_html,
     format_usd,
     read_uptime_str,
@@ -32,6 +33,7 @@ from agy_bridge.telegram.formatters import (
 from agy_bridge.telegram.helpers import (
     edit_message_safe,
     extract_message_metadata,
+    extract_message_text,
     format_exception_text,
     infer_artifact_kind,
     remaining_retry_wait,
@@ -236,6 +238,12 @@ class BridgeCommandsMixin:
     ) -> None:
         topic_label, label_auth = self._extract_topic_label_info(msg)
         self._ensure_topic_provisioned(tid, label=topic_label, overwrite_label=label_auth)
+        msg_id = getattr(msg, "message_id", None)
+        compact_source_msgs = (
+            [{"msg_id": msg_id}]
+            if kind == "compact" and isinstance(msg_id, int) and not isinstance(msg_id, bool)
+            else []
+        )
         hold = self.store.get_quota_hold(tid)
         if hold is not None:
             if kind == "new":
@@ -281,7 +289,7 @@ class BridgeCommandsMixin:
                         "quota_auto_resume": False,
                         "quota_retry_count": 0,
                         "raw_prompt": None,
-                        "source_msgs": [],
+                        "source_msgs": [dict(m) for m in compact_source_msgs],
                         "text_prefix": None,
                     }
                 )
@@ -341,7 +349,9 @@ class BridgeCommandsMixin:
             active_kind=state.active_kind,
             action=ctrl_action,
         )
-        await state.queue.put(QueueItem(kind=kind, thread_id=tid, text=arg))
+        await state.queue.put(
+            QueueItem(kind=kind, thread_id=tid, text=arg, source_msgs=compact_source_msgs)
+        )
         self._sync_topic_queue(state)
         if busy_or_queued:
             if kind == "compact":
@@ -371,7 +381,12 @@ class BridgeCommandsMixin:
 
     async def _on_cmd_cost(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if (tid := self._authorized_thread(update)) is not None:
-            await self._cmd_cost(tid, " ".join(context.args).strip())
+            arg = " ".join(context.args).strip()
+            reply_msg = self._extract_genuine_reply(update.effective_message)
+            if reply_msg is not None and not arg:
+                await self._cmd_cost_for_reply(tid, reply_msg)
+            else:
+                await self._cmd_cost(tid, arg)
 
     async def _on_cmd_model(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if (tid := self._authorized_thread(update)) is None:
@@ -1310,6 +1325,141 @@ class BridgeCommandsMixin:
             mode=mode_lbl,
             turns=summary.get("turns"),
             total_usd=summary.get("total_usd"),
+            ok=True,
+            elapsed_ms=round((time.monotonic() - t0) * 1000, 1),
+        )
+
+    async def _cmd_cost_for_reply(self, thread_id: int, reply_msg: Any) -> None:
+        t0 = time.monotonic()
+        reply_mid = getattr(reply_msg, "message_id", None)
+        if not isinstance(reply_mid, int) or isinstance(reply_mid, bool):
+            await self._cmd_cost(thread_id, "")
+            return
+        self._ensure_topic_provisioned(thread_id)
+        meta = extract_message_metadata(reply_msg)
+        from_user = getattr(reply_msg, "from_user", None)
+        fallback_sender = (
+            ("bot" if getattr(from_user, "is_bot", False) else "user")
+            if from_user is not None
+            else None
+        )
+        fallback_preview = (extract_message_text(reply_msg) or "").strip()[:200]
+        resolved = self.store.resolve_turn_cost_for_message(
+            thread_id,
+            reply_mid,
+            fallback_sent_at=meta.get("sent_at"),
+            fallback_sender=fallback_sender,
+            fallback_preview=fallback_preview,
+        )
+        status = str(resolved.get("status") or "unmatched")
+        turn = resolved.get("turn")
+        msg_ref = resolved.get("message")
+        earliest_turn_at = resolved.get("earliest_turn_at")
+
+        if status in ("exact", "timestamp") and isinstance(turn, dict):
+            turn_tid = int(turn["thread_id"])
+            topic_row = self.store.get_topic(turn_tid) or {}
+            label = str(
+                topic_row.get("label")
+                or ("General" if turn_tid == 1 else f"Topic {turn_tid}")
+            )
+            text = format_turn_cost_html(
+                turn=turn,
+                topic_label=label,
+                message_ref=msg_ref,
+                match_source=status,
+            )
+            await self._send_html(thread_id, text)
+            self._log_action(
+                "cmd_cost",
+                tid=thread_id,
+                mode="reply",
+                match=status,
+                reply_msg_id=reply_mid,
+                turn_id=turn.get("id"),
+                total_usd=turn.get("total_usd"),
+                ok=True,
+                elapsed_ms=round((time.monotonic() - t0) * 1000, 1),
+            )
+            return
+
+        if status == "not_a_turn":
+            await self._send_html(
+                thread_id,
+                f"ℹ️ Message <code>#{reply_mid}</code> is a bridge command or notice, not part of an agent turn.",
+            )
+            self._log_action(
+                "cmd_cost",
+                tid=thread_id,
+                mode="reply",
+                match="not_a_turn",
+                reply_msg_id=reply_mid,
+                ok=True,
+                elapsed_ms=round((time.monotonic() - t0) * 1000, 1),
+            )
+            return
+
+        target_tid = int((msg_ref or {}).get("thread_id") or thread_id)
+        msg_ts = (msg_ref or {}).get("created_at")
+        state = self.topics.get(target_tid)
+        match_lbl = "unmatched"
+        if state is not None and state.turn_busy:
+            latest = self.store.get_latest_turn_cost(thread_id=target_tid)
+            latest_fin = float(latest["finished_at"]) if latest is not None else None
+            in_active = (
+                reply_mid in state.active_source_msg_ids
+                or reply_mid in state.ipc_msg_ids_this_turn
+                or (
+                    state.active_wall_started_at is not None
+                    and msg_ts is not None
+                    and float(msg_ts) >= state.active_wall_started_at - 90.0
+                    and (latest_fin is None or float(msg_ts) > latest_fin)
+                )
+            )
+            if in_active:
+                match_lbl = "in_progress"
+        if match_lbl == "unmatched" and state is not None:
+            queued_items = (*state.carried_prompts, *state.queue._items)
+            if any(
+                isinstance(m, dict) and m.get("msg_id") == reply_mid
+                for it in queued_items
+                for m in it.source_msgs
+            ):
+                match_lbl = "queued"
+
+        if match_lbl == "in_progress":
+            await self._send_html(
+                thread_id,
+                "⏳ That turn is still in progress — reply <code>/cost</code> again once it finishes.",
+            )
+        elif match_lbl == "queued":
+            await self._send_html(
+                thread_id,
+                "⏳ That message is queued and hasn't run yet.",
+            )
+        else:
+            extra = ""
+            if (
+                earliest_turn_at is not None
+                and msg_ts is not None
+                and float(msg_ts) < float(earliest_turn_at) - 90.0
+            ):
+                started_lbl = (
+                    datetime.fromtimestamp(float(earliest_turn_at))
+                    .astimezone()
+                    .strftime("%b %d %H:%M")
+                )
+                extra = f" (cost tracking started {html.escape(started_lbl)})"
+            await self._send_html(
+                thread_id,
+                f"ℹ️ No tracked turn cost found for message <code>#{reply_mid}</code>{extra}.",
+            )
+        self._log_action(
+            "cmd_cost",
+            tid=thread_id,
+            mode="reply",
+            match=match_lbl,
+            reply_msg_id=reply_mid,
             ok=True,
             elapsed_ms=round((time.monotonic() - t0) * 1000, 1),
         )

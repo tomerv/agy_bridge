@@ -75,6 +75,7 @@ class BridgeIpcServer:
         workspaces: WorkspaceManager,
         ensure_topic_fn: Callable[..., Path],
         record_sent_artifact_fn: Callable[[int, Path, int], None],
+        record_sent_message_id_fn: Callable[[int, int], None] | None = None,
         simulate_quota_hold_fn: Callable[..., Awaitable[dict[str, Any]]] | None = None,
         message_exists_fn: Callable[[int], Awaitable[bool]] | None = None,
         trace: TraceLogger | None = None,
@@ -86,6 +87,7 @@ class BridgeIpcServer:
         self.workspaces = workspaces
         self._ensure_topic = ensure_topic_fn
         self._record_sent_artifact = record_sent_artifact_fn
+        self._record_sent_message_id = record_sent_message_id_fn
         self._simulate_quota_hold = simulate_quota_hold_fn
         self._message_exists_fn = message_exists_fn
         self._trace = trace
@@ -479,6 +481,8 @@ class BridgeIpcServer:
                                 full_text=chunk,
                                 sent_at=sent_meta["sent_at"],
                             )
+                            if self._record_sent_message_id is not None:
+                                self._record_sent_message_id(thread_id, sent.message_id)
 
                 def _record_ipc_file(msg: Any, file_path: Path) -> None:
                     meta = extract_message_metadata(msg, fallback_filename=file_path.name)
@@ -496,6 +500,8 @@ class BridgeIpcServer:
                         filename=file_path.name,
                         sent_at=meta["sent_at"],
                     )
+                    if self._record_sent_message_id is not None:
+                        self._record_sent_message_id(thread_id, msg.message_id)
 
                 files_sent = 0
                 for raw_file in files:
