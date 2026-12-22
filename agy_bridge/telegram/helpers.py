@@ -9,6 +9,7 @@ import logging
 import os
 import re
 import time
+import unicodedata
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -40,14 +41,6 @@ _ESCAPE_RE = re.compile(r"\\([*_~`\[\]\\|>-])")
 _LINK_RE = re.compile(r"\[([^\]]+)\]\(((?:[^\s()]+|\([^\s()]*\))+)\)")
 _BARE_URL_RE = re.compile(r"(?<!\w)(https?://[^\s<>]+)")
 
-_BOLD_ITALIC_RE = re.compile(r"\*\*\*(?=\S)([^*\n<>]+?)(?<=\S)\*\*\*")
-_BOLD_STAR_RE = re.compile(r"\*\*(?=\S)([^\n<>]+?)(?<=\S)\*\*")
-_BOLD_UNDER_RE = re.compile(r"(?<!\w)__(?=\S)([^\n<>]+?)(?<=\S)__(?!\w)")
-_STRIKE_RE = re.compile(r"~~(?=\S)([^\n<>]+?)(?<=\S)~~")
-_SPOILER_RE = re.compile(r"\|\|(?=\S)([^\n<>]+?)(?<=\S)\|\|")
-_ITALIC_STAR_RE = re.compile(r"(?<!\*)\*(?=\S)([^*\n<>]+?)(?<=\S)\*(?!\*)")
-_ITALIC_UNDER_RE = re.compile(r"(?<!\w)_(?=\S)([^_\n<>]+?)(?<=\S)_(?!\w)")
-
 _FENCE_OPEN_RE = re.compile(r"^\s{0,3}(`{3,}|~{3,})(.*)$")
 _TASK_ITEM_RE = re.compile(r"^(\s*)[-*+]\s+\[([ xX])\]\s+(.*)$")
 _BULLET_ITEM_RE = re.compile(r"^(\s*)[-*+]\s+(.*)$")
@@ -74,15 +67,142 @@ def chat_action_thread_kwargs(thread_id: int | None) -> dict[str, int]:
     return {"message_thread_id": int(thread_id)}
 
 
-def _apply_inline_tags(escaped_text: str) -> str:
-    working = _BOLD_ITALIC_RE.sub(r"<b><i>\1</i></b>", escaped_text)
-    working = _BOLD_STAR_RE.sub(r"<b>\1</b>", working)
-    working = _BOLD_UNDER_RE.sub(r"<b>\1</b>", working)
-    working = _STRIKE_RE.sub(r"<s>\1</s>", working)
-    working = _SPOILER_RE.sub(r"<tg-spoiler>\1</tg-spoiler>", working)
-    working = _ITALIC_STAR_RE.sub(r"<i>\1</i>", working)
-    working = _ITALIC_UNDER_RE.sub(r"<i>\1</i>", working)
-    return working
+def _is_delim_ws(ch: str | None) -> bool:
+    return ch is None or ch.isspace()
+
+
+def _is_delim_punct(ch: str | None) -> bool:
+    return ch is not None and ch != "\x00" and unicodedata.category(ch)[0] in ("P", "S")
+
+
+def _render_inline_emphasis(text: str) -> str:
+    """Parse nested emphasis/strike/spoiler delimiters into strictly nested Telegram HTML."""
+    tokens: list[dict[str, Any]] = []
+    n = len(text)
+    i = 0
+    while i < n:
+        ch = text[i]
+        if ch in ("*", "_", "~", "|"):
+            j = i + 1
+            while j < n and text[j] == ch:
+                j += 1
+            length = j - i
+            prev_ch = text[i - 1] if i > 0 else None
+            next_ch = text[j] if j < n else None
+            prev_ws = _is_delim_ws(prev_ch)
+            next_ws = _is_delim_ws(next_ch)
+            prev_punct = _is_delim_punct(prev_ch)
+            next_punct = _is_delim_punct(next_ch)
+            left_flanking = (not next_ws) and ((not next_punct) or prev_ws or prev_punct)
+            right_flanking = (not prev_ws) and ((not prev_punct) or next_ws or next_punct)
+
+            if ch == "*":
+                can_open = left_flanking
+                can_close = right_flanking
+            elif ch == "_":
+                can_open = left_flanking and (not right_flanking or prev_punct)
+                can_close = right_flanking and (not left_flanking or next_punct)
+            else:
+                can_open = length == 2 and left_flanking
+                can_close = length == 2 and right_flanking
+
+            if can_open or can_close:
+                tokens.append(
+                    {
+                        "kind": "delim",
+                        "ch": ch,
+                        "len": length,
+                        "orig_len": length,
+                        "can_open": can_open,
+                        "can_close": can_close,
+                        "active": True,
+                        "emit_before": [],
+                        "emit_after": [],
+                    }
+                )
+            else:
+                tokens.append({"kind": "text", "text": text[i:j]})
+            i = j
+        else:
+            j = i + 1
+            while j < n and text[j] not in ("*", "_", "~", "|"):
+                j += 1
+            tokens.append({"kind": "text", "text": text[i:j]})
+            i = j
+
+    for closer_idx, closer in enumerate(tokens):
+        if closer["kind"] != "delim" or not closer["can_close"]:
+            continue
+        ch = closer["ch"]
+        while closer["len"] > 0:
+            found_idx = -1
+            for opener_idx in range(closer_idx - 1, -1, -1):
+                opener = tokens[opener_idx]
+                if (
+                    opener["kind"] != "delim"
+                    or not opener["active"]
+                    or not opener["can_open"]
+                    or opener["len"] <= 0
+                    or opener["ch"] != ch
+                ):
+                    continue
+                if ch in ("*", "_"):
+                    if (
+                        (opener["can_close"] or closer["can_open"])
+                        and (opener["orig_len"] + closer["orig_len"]) % 3 == 0
+                        and not (
+                            opener["orig_len"] % 3 == 0 and closer["orig_len"] % 3 == 0
+                        )
+                    ):
+                        continue
+                else:
+                    if opener["len"] != 2 or closer["len"] != 2:
+                        continue
+                found_idx = opener_idx
+                break
+
+            if found_idx < 0:
+                break
+
+            opener = tokens[found_idx]
+            if ch == "~":
+                use = 2
+                open_tag, close_tag = "<s>", "</s>"
+            elif ch == "|":
+                use = 2
+                open_tag, close_tag = "<tg-spoiler>", "</tg-spoiler>"
+            else:
+                use = (
+                    1
+                    if (
+                        opener["len"] == 1
+                        or closer["len"] == 1
+                        or (opener["len"] == 3 and closer["len"] == 3)
+                    )
+                    else 2
+                )
+                open_tag, close_tag = ("<i>", "</i>") if use == 1 else ("<b>", "</b>")
+
+            opener["emit_after"].insert(0, open_tag)
+            closer["emit_before"].append(close_tag)
+            opener["len"] -= use
+            closer["len"] -= use
+
+            for k in range(found_idx + 1, closer_idx):
+                if tokens[k]["kind"] == "delim":
+                    tokens[k]["active"] = False
+
+    parts: list[str] = []
+    for tok in tokens:
+        if tok["kind"] == "text":
+            parts.append(html.escape(tok["text"]))
+        else:
+            parts.append(
+                "".join(tok["emit_before"])
+                + html.escape(tok["ch"] * tok["len"])
+                + "".join(tok["emit_after"])
+            )
+    return "".join(parts)
 
 
 def _restore_placeholders(text: str, placeholders: list[str]) -> str:
@@ -125,7 +245,7 @@ def _format_inline(text: str) -> str:
         url = match.group(2)
         low_url = url.lower()
         if low_url.startswith(("https://", "http://", "tg://", "mailto:")):
-            safe_label = _apply_inline_tags(html.escape(label))
+            safe_label = _render_inline_emphasis(label)
             safe_url = html.escape(url, quote=True)
             return _stash(f'<a href="{safe_url}">{safe_label}</a>')
 
@@ -161,8 +281,7 @@ def _format_inline(text: str) -> str:
     working = _LINK_RE.sub(_repl_link, working)
     working = _BARE_URL_RE.sub(_repl_bare_url, working)
 
-    working = html.escape(working)
-    working = _apply_inline_tags(working)
+    working = _render_inline_emphasis(working)
     return _restore_placeholders(working, placeholders)
 
 

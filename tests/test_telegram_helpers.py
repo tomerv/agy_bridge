@@ -201,6 +201,38 @@ class TgHelpersTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("<b>bold <i>italic</i> <code>code</code></b>", markdown_to_telegram_html(samples[0]))
         self.assertEqual("<code>code.md</code>", markdown_to_telegram_html(samples[3]))
 
+    def test_nested_emphasis_parentheses_and_mixed_delimiters(self) -> None:
+        cases = [
+            ("*(got **more** novel!)*", "<i>(got <b>more</b> novel!)</i>"),
+            (
+                "*(Hybrid note: uses **`0.71%` quota** and **`$0.85/wk`**.)*",
+                "<i>(Hybrid note: uses <b><code>0.71%</code> quota</b> and <b><code>$0.85/wk</code></b>.)</i>",
+            ),
+            ("*(**like this**)*", "<i>(<b>like this</b>)</i>"),
+            ("*(**(like this)**)*", "<i>(<b>(like this)</b>)</i>"),
+            ("**(like this)**", "<b>(like this)</b>"),
+            ("*(like this)*", "<i>(like this)</i>"),
+            (
+                "**Usborne — *Little Children's Dot-to-Dot Book***",
+                "<b>Usborne — <i>Little Children&#x27;s Dot-to-Dot Book</i></b>",
+            ),
+            (
+                "***Play Smart Mighty Mazes* (5+)**",
+                "<b><i>Play Smart Mighty Mazes</i> (5+)</b>",
+            ),
+            ("**a*b*c**", "<b>a<i>b</i>c</b>"),
+            ("_(got **more** novel!)_", "<i>(got <b>more</b> novel!)</i>"),
+            ("~~strike **bold**~~", "<s>strike <b>bold</b></s>"),
+            (
+                "||secret **bold** *italic*||",
+                "<tg-spoiler>secret <b>bold</b> <i>italic</i></tg-spoiler>",
+            ),
+        ]
+        for src, expected in cases:
+            out = markdown_to_telegram_html(src)
+            self._assert_valid_tg_html(out)
+            self.assertEqual(out, expected, f"Failed for input: {src!r}")
+
     def test_split_text_boundaries_and_code_fences(self) -> None:
         self.assertEqual(split_text("   "), [])
         self.assertEqual(split_text("short", max_len=100), ["short"])
