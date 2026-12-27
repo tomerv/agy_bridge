@@ -24,6 +24,17 @@ SENDER_USER_COMMAND = "user (bridge command)"
 MAX_MESSAGES_PER_TOPIC = 5000
 MAX_FULL_TEXT_CHARS = 4096
 MAX_PENDING_REACTIONS_PER_TOPIC = 25
+_SQL_IN_CHUNK_SIZE = 500
+
+
+def _normalize_positive_ids(message_ids: Sequence[int]) -> list[int]:
+    return sorted(
+        {
+            int(mid)
+            for mid in message_ids
+            if not isinstance(mid, bool) and int(mid) > 0
+        }
+    )
 
 _MESSAGE_EXTRA_COLUMNS: tuple[tuple[str, str], ...] = (
     ("kind", "TEXT"),
@@ -58,6 +69,19 @@ class SessionStore:
             ).fetchall():
                 if r["max_id"] is not None:
                     self._latest_msg_id[int(r["thread_id"])] = int(r["max_id"])
+
+    def _ensure_columns(
+        self, table: str, columns: Sequence[tuple[str, str]]
+    ) -> None:
+        existing = {
+            str(r["name"])
+            for r in self._conn.execute(f"PRAGMA table_info({table})").fetchall()
+        }
+        for col_name, col_type in columns:
+            if col_name not in existing:
+                self._conn.execute(
+                    f"ALTER TABLE {table} ADD COLUMN {col_name} {col_type}"
+                )
 
     def _init_schema(self) -> None:
         self._conn.executescript(
@@ -181,29 +205,9 @@ class SessionStore:
             CREATE INDEX IF NOT EXISTS idx_pending_reactions_thread ON pending_reactions (thread_id, updated_at);
             """
         )
-        cols = {
-            str(r["name"])
-            for r in self._conn.execute("PRAGMA table_info(topics)").fetchall()
-        }
-        if "model_spec" not in cols:
-            self._conn.execute("ALTER TABLE topics ADD COLUMN model_spec TEXT")
-        qh_cols = {
-            str(r["name"])
-            for r in self._conn.execute("PRAGMA table_info(quota_holds)").fetchall()
-        }
-        if "source_msgs_json" not in qh_cols:
-            self._conn.execute(
-                "ALTER TABLE quota_holds ADD COLUMN source_msgs_json TEXT"
-            )
-        msg_cols = {
-            str(r["name"])
-            for r in self._conn.execute("PRAGMA table_info(messages)").fetchall()
-        }
-        for col_name, col_type in _MESSAGE_EXTRA_COLUMNS:
-            if col_name not in msg_cols:
-                self._conn.execute(
-                    f"ALTER TABLE messages ADD COLUMN {col_name} {col_type}"
-                )
+        self._ensure_columns("topics", (("model_spec", "TEXT"),))
+        self._ensure_columns("quota_holds", (("source_msgs_json", "TEXT"),))
+        self._ensure_columns("messages", _MESSAGE_EXTRA_COLUMNS)
         self._conn.execute(
             "UPDATE messages SET sent_at = created_at WHERE sent_at IS NULL"
         )
@@ -605,19 +609,13 @@ class SessionStore:
     def get_messages_by_ids(
         self, message_ids: Sequence[int]
     ) -> dict[int, dict[str, Any]]:
-        ids = sorted(
-            {
-                int(mid)
-                for mid in message_ids
-                if not isinstance(mid, bool) and int(mid) > 0
-            }
-        )
+        ids = _normalize_positive_ids(message_ids)
         if not ids:
             return {}
         out: dict[int, dict[str, Any]] = {}
         with self._lock:
-            for idx in range(0, len(ids), 500):
-                chunk = ids[idx : idx + 500]
+            for idx in range(0, len(ids), _SQL_IN_CHUNK_SIZE):
+                chunk = ids[idx : idx + _SQL_IN_CHUNK_SIZE]
                 placeholders = ",".join("?" for _ in chunk)
                 rows = self._conn.execute(
                     f"SELECT * FROM messages WHERE message_id IN ({placeholders})",
@@ -631,20 +629,14 @@ class SessionStore:
     def mark_messages_deleted(
         self, message_ids: Sequence[int], deleted_at: float | None = None
     ) -> int:
-        ids = sorted(
-            {
-                int(mid)
-                for mid in message_ids
-                if not isinstance(mid, bool) and int(mid) > 0
-            }
-        )
+        ids = _normalize_positive_ids(message_ids)
         if not ids:
             return 0
         ts = float(deleted_at) if deleted_at is not None else time.time()
         updated = 0
         with self._lock:
-            for idx in range(0, len(ids), 500):
-                chunk = ids[idx : idx + 500]
+            for idx in range(0, len(ids), _SQL_IN_CHUNK_SIZE):
+                chunk = ids[idx : idx + _SQL_IN_CHUNK_SIZE]
                 placeholders = ",".join("?" for _ in chunk)
                 cur = self._conn.execute(
                     f"""
@@ -687,13 +679,7 @@ class SessionStore:
             clauses.append("message_id > ?")
             params.append(int(after_id))
         if message_ids is not None:
-            mids = sorted(
-                {
-                    int(mid)
-                    for mid in message_ids
-                    if not isinstance(mid, bool) and int(mid) > 0
-                }
-            )
+            mids = _normalize_positive_ids(message_ids)
             if not mids:
                 return []
             placeholders = ",".join("?" for _ in mids)
@@ -1524,20 +1510,14 @@ class SessionStore:
         self, turn_cost_id: int, message_ids: Sequence[int]
     ) -> int:
         """Associate one or more recorded message IDs with a `turn_costs` row."""
-        ids = sorted(
-            {
-                int(mid)
-                for mid in message_ids
-                if not isinstance(mid, bool) and int(mid) > 0
-            }
-        )
+        ids = _normalize_positive_ids(message_ids)
         if not ids:
             return 0
         tc_id = int(turn_cost_id)
         updated = 0
         with self._lock:
-            for idx in range(0, len(ids), 500):
-                chunk = ids[idx : idx + 500]
+            for idx in range(0, len(ids), _SQL_IN_CHUNK_SIZE):
+                chunk = ids[idx : idx + _SQL_IN_CHUNK_SIZE]
                 placeholders = ",".join("?" for _ in chunk)
                 cur = self._conn.execute(
                     f"UPDATE messages SET turn_cost_id = ? WHERE message_id IN ({placeholders})",
