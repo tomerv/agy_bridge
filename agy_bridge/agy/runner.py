@@ -20,9 +20,9 @@ from urllib.parse import urlparse
 
 from agy_bridge.agy.pricing import (
     compute_token_cost,
-    compute_turn_cost_from_models,
     extract_token_usage,
     read_transcript_model_usage,
+    reconcile_transcript_cost,
     snapshot_transcript_offset,
 )
 from agy_bridge.core.trace import TraceLogger, preview_text
@@ -31,7 +31,100 @@ from agy_bridge.telegram.formatters import AcpStatusInfo
 LOGGER = logging.getLogger("agy-bridge.runner")
 
 STREAM_BUFFER_LIMIT = 16 * 1024 * 1024  # 16 MiB to handle large NDJSON lines.
+DEFAULT_MID_TURN_IDLE_SECONDS = 2.5
 _ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+
+
+class MidTurnFlusher:
+    """Coordinate immediate and idle-timed mid-turn text flushes without overlap."""
+
+    def __init__(
+        self,
+        *,
+        tracker: TurnProgressTracker,
+        on_mid_turn_text: Callable[[str], Awaitable[None]] | None,
+        idle_seconds: float,
+        is_cancelled: Callable[[], bool],
+        trace_fn: Callable[..., None],
+        thread_id: int | None,
+        sid_fn: Callable[[], str | None],
+    ) -> None:
+        self._tracker = tracker
+        self._on_mid_turn_text = on_mid_turn_text
+        self._idle_seconds = idle_seconds
+        self._is_cancelled = is_cancelled
+        self._trace_fn = trace_fn
+        self._thread_id = thread_id
+        self._sid_fn = sid_fn
+        self._lock = asyncio.Lock()
+        self._idle_task: asyncio.Task[None] | None = None
+
+    def cancel_idle(self) -> None:
+        cur_task = asyncio.current_task()
+        if (
+            self._idle_task is not None
+            and not self._idle_task.done()
+            and self._idle_task is not cur_task
+        ):
+            self._idle_task.cancel()
+        self._idle_task = None
+
+    async def flush(self, reason: str) -> None:
+        self.cancel_idle()
+        if self._on_mid_turn_text is None or self._is_cancelled():
+            return
+        async with self._lock:
+            msg = self._tracker.pop_mid_turn_text()
+            if msg:
+                self._trace_fn(
+                    "mid_turn_flush",
+                    tid=self._thread_id,
+                    sid=self._sid_fn(),
+                    reason=reason,
+                    chars=len(msg),
+                    preview=preview_text(msg, 100),
+                )
+                await self._on_mid_turn_text(msg)
+
+    def schedule_idle(self) -> None:
+        if (
+            self._on_mid_turn_text is None
+            or self._idle_seconds <= 0
+            or self._tracker.ask_question_active
+        ):
+            return
+        self.cancel_idle()
+        self._trace_fn(
+            "mid_turn_idle_armed",
+            tid=self._thread_id,
+            sid=self._sid_fn(),
+            delay_s=self._idle_seconds,
+        )
+
+        async def _wait_and_flush() -> None:
+            try:
+                await asyncio.sleep(self._idle_seconds)
+            except asyncio.CancelledError:
+                return
+            self._trace_fn(
+                "mid_turn_idle_fired",
+                tid=self._thread_id,
+                sid=self._sid_fn(),
+            )
+            await self.flush("idle")
+
+        self._idle_task = asyncio.create_task(_wait_and_flush())
+
+    async def close(self) -> None:
+        pending_idle = self._idle_task
+        self.cancel_idle()
+        if pending_idle is not None:
+            try:
+                await pending_idle
+            except asyncio.CancelledError:
+                pass
+        async with self._lock:
+            pass
 
 
 @dataclass
@@ -1063,7 +1156,7 @@ class AgyRunner:
         on_conversation_id: Callable[[str], Awaitable[None]] | None = None,
         on_progress: Callable[[str], Awaitable[None]] | None = None,
         on_mid_turn_text: Callable[[str], Awaitable[None]] | None = None,
-        mid_turn_text_idle_seconds: float = 2.5,
+        mid_turn_text_idle_seconds: float = DEFAULT_MID_TURN_IDLE_SECONDS,
         thinking_status: str = "🧠 Thinking...",
     ) -> AgyTurnResult:
         if self._can_use_acp(model_spec):
@@ -1173,66 +1266,15 @@ class AgyRunner:
             seek_end=bool(conversation_id),
         )
         tracker = TurnProgressTracker(thinking_status=thinking_status)
-        flush_lock = asyncio.Lock()
-        idle_flush_task: asyncio.Task[None] | None = None
-
-        def _cancel_idle_flush() -> None:
-            nonlocal idle_flush_task
-            cur_task = asyncio.current_task()
-            if (
-                idle_flush_task is not None
-                and not idle_flush_task.done()
-                and idle_flush_task is not cur_task
-            ):
-                idle_flush_task.cancel()
-            idle_flush_task = None
-
-        async def _flush_mid_turn_text(reason: str) -> None:
-            _cancel_idle_flush()
-            if on_mid_turn_text is None or run_handle.cancelled:
-                return
-            async with flush_lock:
-                msg = tracker.pop_mid_turn_text()
-                if msg:
-                    self._trace_event(
-                        "mid_turn_flush",
-                        tid=thread_id,
-                        sid=resolved_conv_id,
-                        reason=reason,
-                        chars=len(msg),
-                        preview=preview_text(msg, 100),
-                    )
-                    await on_mid_turn_text(msg)
-
-        def _schedule_idle_flush() -> None:
-            nonlocal idle_flush_task
-            if (
-                on_mid_turn_text is None
-                or mid_turn_text_idle_seconds <= 0
-                or tracker.ask_question_active
-            ):
-                return
-            _cancel_idle_flush()
-            self._trace_event(
-                "mid_turn_idle_armed",
-                tid=thread_id,
-                sid=resolved_conv_id,
-                delay_s=mid_turn_text_idle_seconds,
-            )
-
-            async def _wait_and_flush() -> None:
-                try:
-                    await asyncio.sleep(mid_turn_text_idle_seconds)
-                except asyncio.CancelledError:
-                    return
-                self._trace_event(
-                    "mid_turn_idle_fired",
-                    tid=thread_id,
-                    sid=resolved_conv_id,
-                )
-                await _flush_mid_turn_text("idle")
-
-            idle_flush_task = asyncio.create_task(_wait_and_flush())
+        flusher = MidTurnFlusher(
+            tracker=tracker,
+            on_mid_turn_text=on_mid_turn_text,
+            idle_seconds=mid_turn_text_idle_seconds,
+            is_cancelled=lambda: run_handle.cancelled,
+            trace_fn=self._trace_event,
+            thread_id=thread_id,
+            sid_fn=lambda: resolved_conv_id,
+        )
 
         result_text = ""
         status = "UNKNOWN"
@@ -1290,9 +1332,9 @@ class AgyRunner:
                         tool_info = step.get("tool_info") or {}
                         tname = str(step.get("tool_name") or tool_info.get("name") or "")
                         log_tool = tname or None
-                        _cancel_idle_flush()
+                        flusher.cancel_idle()
                         if tname != "ask_question":
-                            await _flush_mid_turn_text("tool")
+                            await flusher.flush("tool")
                         raw_params = tool_info.get("parameters")
                         stream_params = raw_params if isinstance(raw_params, dict) else {}
                         merged_params = tailer.lookup_tool_args(
@@ -1309,8 +1351,8 @@ class AgyRunner:
                             extra_params=merged_params,
                         )
                     elif step_type == "subagent" or step.get("subagent_info"):
-                        _cancel_idle_flush()
-                        await _flush_mid_turn_text("subagent")
+                        flusher.cancel_idle()
+                        await flusher.flush("subagent")
                         subs = (step.get("subagent_info") or {}).get("subagents") or []
                         roles = [
                             s.get("role") or s.get("type_name") or "subagent"
@@ -1323,10 +1365,10 @@ class AgyRunner:
                         if isinstance(delta, str) and delta:
                             log_chars = len(delta)
                             progress_msg = tracker.on_text_delta(delta)
-                            _schedule_idle_flush()
+                            flusher.schedule_idle()
                         elif step_state == "DONE":
-                            _cancel_idle_flush()
-                            await _flush_mid_turn_text("step_done")
+                            flusher.cancel_idle()
+                            await flusher.flush("step_done")
                             progress_msg = tracker.on_thought_summary(tailer.poll())
                     elif step_type == "error" or step.get("error"):
                         err = step.get("error")
@@ -1376,15 +1418,7 @@ class AgyRunner:
                             result_text = val
                             break
         finally:
-            pending_idle = idle_flush_task
-            _cancel_idle_flush()
-            if pending_idle is not None:
-                try:
-                    await pending_idle
-                except asyncio.CancelledError:
-                    pass
-            async with flush_lock:
-                pass
+            await flusher.close()
             await stderr_task
             exit_code = await proc.wait()
 
@@ -1399,30 +1433,12 @@ class AgyRunner:
             if resolved_conv_id
             else None
         )
-        transcript_cost = (
-            compute_turn_cost_from_models(
-                per_model,
-                turn_thinking_tokens=(token_usage or {}).get("thinking"),
-            )
-            if per_model
-            else None
+        cost_usd, token_usage, total_tokens = reconcile_transcript_cost(
+            per_model,
+            token_usage=token_usage,
+            total_tokens=total_tokens,
+            fallback_cost_usd=cost_usd,
         )
-        if transcript_cost is not None:
-            cost_usd = transcript_cost
-        if token_usage is None and per_model:
-            sum_in = sum(m["input"] for m in per_model)
-            sum_cache = sum(m["cache_read"] for m in per_model)
-            sum_out = sum(m["output"] for m in per_model)
-            sum_tot = sum(m["total"] for m in per_model)
-            token_usage = {
-                "input": sum_in,
-                "cache_read": sum_cache,
-                "output": sum_out,
-                "thinking": None,
-                "total": sum_tot,
-            }
-            if total_tokens is None:
-                total_tokens = sum_tot
 
         final_text = tracker.final_text(fallback=result_text)
 

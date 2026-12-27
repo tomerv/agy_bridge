@@ -642,3 +642,37 @@ def compute_turn_cost_from_models(
         "source": "transcript",
         "by_model": by_model,
     }
+
+
+def reconcile_transcript_cost(
+    per_model: list[dict[str, Any]] | None,
+    *,
+    token_usage: dict[str, int | None] | None,
+    total_tokens: int | None,
+    fallback_cost_usd: dict[str, Any] | None = None,
+) -> tuple[dict[str, Any] | None, dict[str, int | None] | None, int | None]:
+    """Reconcile transcript-derived cost and backfill missing token usage totals."""
+    transcript_cost = (
+        compute_turn_cost_from_models(
+            per_model,
+            turn_thinking_tokens=(token_usage or {}).get("thinking"),
+        )
+        if per_model
+        else None
+    )
+    cost_usd = transcript_cost if transcript_cost is not None else fallback_cost_usd
+    if token_usage is None and per_model:
+        sum_in = sum(m["input"] for m in per_model)
+        sum_cache = sum(m["cache_read"] for m in per_model)
+        sum_out = sum(m["output"] for m in per_model)
+        sum_tot = sum(m["total"] for m in per_model)
+        token_usage = {
+            "input": sum_in,
+            "cache_read": sum_cache,
+            "output": sum_out,
+            "thinking": None,
+            "total": sum_tot,
+        }
+        if total_tokens is None:
+            total_tokens = sum_tot
+    return cost_usd, token_usage, total_tokens

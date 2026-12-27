@@ -15,15 +15,17 @@ from typing import Any
 
 from agy_bridge.agy.pricing import (
     compute_token_cost,
-    compute_turn_cost_from_models,
     extract_token_usage,
     read_transcript_model_usage,
+    reconcile_transcript_cost,
     snapshot_transcript_offset,
     transcript_path_for,
 )
 from agy_bridge.agy.runner import (
+    DEFAULT_MID_TURN_IDLE_SECONDS,
     STREAM_BUFFER_LIMIT,
     AgyTurnResult,
+    MidTurnFlusher,
     TurnProgressTracker,
     _build_child_env,
     _format_timeout_seconds,
@@ -34,20 +36,9 @@ from agy_bridge.telegram.formatters import (
     AcpStatusInfo,
     extract_inline_runtime_error,
 )
+from agy_bridge.telegram.helpers import format_exception_text
 
 LOGGER = logging.getLogger("agy-bridge.acp")
-
-
-def _format_exc(exc: BaseException) -> str:
-    msg = str(exc).strip()
-    if msg:
-        return msg
-    cause = exc.__cause__
-    if cause is not None:
-        cause_msg = str(cause).strip()
-        if cause_msg:
-            return f"{type(exc).__name__}: {cause_msg}"
-    return type(exc).__name__
 
 
 class AcpError(RuntimeError):
@@ -230,7 +221,9 @@ class AcpClient:
                     start_new_session=True,
                 )
             except OSError as exc:
-                raise AcpProcessError(f"Failed to start agy acp: {_format_exc(exc)}") from exc
+                raise AcpProcessError(
+                    f"Failed to start agy acp: {format_exception_text(exc)}"
+                ) from exc
 
             self._proc = proc
             self._started_bin_fp = bin_fp
@@ -272,7 +265,9 @@ class AcpClient:
                 await self.stop()
                 if isinstance(exc, AcpProcessError):
                     raise
-                raise AcpProcessError(f"agy acp initialize failed: {_format_exc(exc)}") from exc
+                raise AcpProcessError(
+                    f"agy acp initialize failed: {format_exception_text(exc)}"
+                ) from exc
 
     async def _cleanup_dead_tasks(self) -> None:
         for task_attr in ("_reader_task", "_stderr_task"):
@@ -298,7 +293,7 @@ class AcpClient:
                 await proc.stdin.drain()
             except (BrokenPipeError, ConnectionResetError, OSError) as exc:
                 raise AcpProcessError(
-                    f"Failed writing to agy acp stdin: {_format_exc(exc)}"
+                    f"Failed writing to agy acp stdin: {format_exception_text(exc)}"
                 ) from exc
 
     async def _request(
@@ -442,7 +437,7 @@ class AcpClient:
             cancelled = True
             raise
         except Exception as exc:
-            err_text = _format_exc(exc)
+            err_text = format_exception_text(exc)
             exit_detail = f"agy acp reader error: {err_text}"
             LOGGER.warning("agy acp stdout reader error: %s", err_text)
         finally:
@@ -620,7 +615,7 @@ class AcpClient:
         on_conversation_id: Callable[[str], Awaitable[None]] | None = None,
         on_progress: Callable[[str], Awaitable[None]] | None = None,
         on_mid_turn_text: Callable[[str], Awaitable[None]] | None = None,
-        mid_turn_text_idle_seconds: float = 2.5,
+        mid_turn_text_idle_seconds: float = DEFAULT_MID_TURN_IDLE_SECONDS,
         thinking_status: str = "🧠 Thinking...",
     ) -> AgyTurnResult:
         """Execute a single prompt turn via `agy acp` and stream progress."""
@@ -761,65 +756,16 @@ class AcpClient:
 
             tracker = TurnProgressTracker(thinking_status=thinking_status)
             tool_names: dict[str, str] = {}
-            flush_lock = asyncio.Lock()
-            idle_flush_task: asyncio.Task[None] | None = None
+            flusher = MidTurnFlusher(
+                tracker=tracker,
+                on_mid_turn_text=on_mid_turn_text,
+                idle_seconds=mid_turn_text_idle_seconds,
+                is_cancelled=lambda: run_handle.cancelled,
+                trace_fn=self._trace_event,
+                thread_id=thread_id,
+                sid_fn=lambda: session_id,
+            )
             last_turn_usage: dict[str, Any] | None = None
-
-            def _cancel_idle_flush() -> None:
-                nonlocal idle_flush_task
-                cur_task = asyncio.current_task()
-                if (
-                    idle_flush_task is not None
-                    and not idle_flush_task.done()
-                    and idle_flush_task is not cur_task
-                ):
-                    idle_flush_task.cancel()
-                idle_flush_task = None
-
-            async def _flush_mid_turn_text(reason: str) -> None:
-                _cancel_idle_flush()
-                if on_mid_turn_text is None or run_handle.cancelled:
-                    return
-                async with flush_lock:
-                    msg = tracker.pop_mid_turn_text()
-                    if msg:
-                        self._trace_event(
-                            "mid_turn_flush",
-                            tid=thread_id,
-                            sid=session_id,
-                            reason=reason,
-                            chars=len(msg),
-                            preview=preview_text(msg, 100),
-                        )
-                        await on_mid_turn_text(msg)
-
-            def _schedule_idle_flush() -> None:
-                nonlocal idle_flush_task
-                if (
-                    on_mid_turn_text is None
-                    or mid_turn_text_idle_seconds <= 0
-                    or tracker.ask_question_active
-                ):
-                    return
-                _cancel_idle_flush()
-                self._trace_event(
-                    "mid_turn_idle_armed",
-                    tid=thread_id,
-                    sid=session_id,
-                    delay_s=mid_turn_text_idle_seconds,
-                )
-
-                async def _wait_and_flush() -> None:
-                    try:
-                        await asyncio.sleep(mid_turn_text_idle_seconds)
-                    except asyncio.CancelledError:
-                        return
-                    self._trace_event(
-                        "mid_turn_idle_fired", tid=thread_id, sid=session_id
-                    )
-                    await _flush_mid_turn_text("idle")
-
-                idle_flush_task = asyncio.create_task(_wait_and_flush())
 
             async def _handle_update(u: dict[str, Any]) -> None:
                 nonlocal last_turn_usage
@@ -829,8 +775,8 @@ class AcpClient:
                     content = u.get("content") or {}
                     delta = content.get("text") if isinstance(content, dict) else None
                     if isinstance(delta, str) and delta:
-                        _cancel_idle_flush()
-                        await _flush_mid_turn_text("thought")
+                        flusher.cancel_idle()
+                        await flusher.flush("thought")
                         progress_msg = tracker.on_thought_chunk(delta)
                         self._trace_event(
                             "stream_update",
@@ -849,9 +795,9 @@ class AcpClient:
                             tool_names[tc_id] = tname
                     else:
                         tname = tool_names.get(tc_id, "")
-                    _cancel_idle_flush()
+                    flusher.cancel_idle()
                     if tname != "ask_question":
-                        await _flush_mid_turn_text("tool")
+                        await flusher.flush("tool")
                     tstatus = str(u.get("status") or "").lower()
                     targs: dict[str, Any] = {}
                     if isinstance(u.get("args"), dict):
@@ -890,7 +836,7 @@ class AcpClient:
                             chunk_idx=tracker.response_chunk_count,
                             preview=preview_text(delta, 100),
                         )
-                        _schedule_idle_flush()
+                        flusher.schedule_idle()
                 else:
                     extra: dict[str, Any] = {}
                     if kind == "usage_update":
@@ -932,17 +878,9 @@ class AcpClient:
                     if isinstance(raw_res, dict):
                         res = raw_res
                 except AcpError as exc:
-                    error_msg = _format_exc(exc)
+                    error_msg = format_exception_text(exc)
             finally:
-                pending_idle = idle_flush_task
-                _cancel_idle_flush()
-                if pending_idle is not None:
-                    try:
-                        await pending_idle
-                    except asyncio.CancelledError:
-                        pass
-                async with flush_lock:
-                    pass
+                await flusher.close()
                 self._session_queues.pop(session_id, None)
                 if not prompt_task.done():
                     prompt_task.cancel()
@@ -988,32 +926,15 @@ class AcpClient:
                         model_spec=model_spec,
                         fallback_model=active_model,
                     )
-            cost_usd = (
-                compute_turn_cost_from_models(
-                    per_model,
-                    turn_thinking_tokens=(token_usage or {}).get("thinking"),
-                )
-                if per_model
-                else None
+            cost_usd, token_usage, total_tokens = reconcile_transcript_cost(
+                per_model,
+                token_usage=token_usage,
+                total_tokens=total_tokens,
             )
             if cost_usd is None:
                 cost_usd = compute_token_cost(
                     active_model, usage, model_spec=model_spec
                 )
-            if token_usage is None and per_model:
-                sum_in = sum(m["input"] for m in per_model)
-                sum_cache = sum(m["cache_read"] for m in per_model)
-                sum_out = sum(m["output"] for m in per_model)
-                sum_tot = sum(m["total"] for m in per_model)
-                token_usage = {
-                    "input": sum_in,
-                    "cache_read": sum_cache,
-                    "output": sum_out,
-                    "thinking": None,
-                    "total": sum_tot,
-                }
-                if total_tokens is None:
-                    total_tokens = sum_tot
 
             final_text = tracker.final_text()
             inline_err = extract_inline_runtime_error(
