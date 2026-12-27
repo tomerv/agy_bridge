@@ -16,13 +16,13 @@ from agy_bridge.core.topic_state import (
     QueueItem,
     _edit_source_msgs,
     _PendingBatch,
+    _queue_item_to_dict,
     _render_prompt_from_parts,
 )
 from agy_bridge.core.trace import preview_text
 from agy_bridge.core.workspace import GENERAL_THREAD_ID
 from agy_bridge.telegram.context import _format_local_ts
 from agy_bridge.telegram.helpers import (
-    edit_message_safe,
     extract_message_metadata,
     extract_message_text,
     format_exception_text,
@@ -819,18 +819,15 @@ class BridgeInboundMixin:
         if hold is not None:
             queued = list(self.store.list_topic_queues().get(thread_id, ()))
             queued.append(
-                {
-                    "kind": "prompt",
-                    "text": prompt,
-                    "steered": False,
-                    "resume_count": 0,
-                    "resumed": False,
-                    "quota_auto_resume": True,
-                    "quota_retry_count": 0,
-                    "raw_prompt": None,
-                    "source_msgs": tracked_msgs,
-                    "text_prefix": text_prefix,
-                }
+                _queue_item_to_dict(
+                    QueueItem(
+                        kind="prompt",
+                        thread_id=thread_id,
+                        text=prompt,
+                        source_msgs=tracked_msgs,
+                        text_prefix=text_prefix,
+                    )
+                )
             )
             self.store.set_topic_queue(thread_id, queued)
             if time.time() >= float(hold["reset_at"]):
@@ -852,22 +849,9 @@ class BridgeInboundMixin:
                 active_kind=None,
                 action="queued_quota_hold",
             )
-            notice_id = hold.get("notice_msg_id")
-            if isinstance(notice_id, int):
-                try:
-                    await edit_message_safe(
-                        self.app.bot,
-                        self.config.allowed_chat_id,
-                        notice_id,
-                        self._format_quota_hold_html(hold, len(queued)),
-                        parse_mode="HTML",
-                        reply_markup=self._quota_hold_markup(
-                            thread_id, bool(hold["auto_resume"])
-                        ),
-                        retry_on_flood=False,
-                    )
-                except Exception:
-                    pass
+            await self._refresh_quota_hold_notice(
+                thread_id, hold, len(queued), retry_on_flood=False
+            )
             rem_str = self._format_wait_short(
                 max(0.0, float(hold["reset_at"]) - time.time())
             )

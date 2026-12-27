@@ -11,6 +11,8 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
+from agy_bridge.core.topic_state import DEFAULT_QUOTA_AUTO_RESUME
+
 MAX_MESSAGES_PER_TOPIC = 5000
 MAX_FULL_TEXT_CHARS = 4096
 MAX_PENDING_REACTIONS_PER_TOPIC = 25
@@ -51,7 +53,7 @@ class SessionStore:
 
     def _init_schema(self) -> None:
         self._conn.executescript(
-            """
+            f"""
             CREATE TABLE IF NOT EXISTS topics (
                 thread_id INTEGER PRIMARY KEY,
                 workspace_dir TEXT NOT NULL,
@@ -120,7 +122,7 @@ class SessionStore:
                 outbox_snap_json TEXT,
                 quota_group TEXT,
                 reset_at REAL NOT NULL,
-                auto_resume INTEGER NOT NULL DEFAULT 1,
+                auto_resume INTEGER NOT NULL DEFAULT {int(DEFAULT_QUOTA_AUTO_RESUME)},
                 retry_count INTEGER NOT NULL DEFAULT 0,
                 notice_msg_id INTEGER,
                 reason_text TEXT NOT NULL,
@@ -1001,7 +1003,7 @@ class SessionStore:
         outbox_snap: dict[Path, tuple[int, int]] | None = None,
         quota_group: str | None = None,
         reset_at: float,
-        auto_resume: bool = True,
+        auto_resume: bool = DEFAULT_QUOTA_AUTO_RESUME,
         retry_count: int = 0,
         notice_msg_id: int | None = None,
         reason_text: str = "",

@@ -17,7 +17,11 @@ import psutil
 from telegram import BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import ContextTypes
 
-from agy_bridge.core.topic_state import QueueItem, _html_to_preview
+from agy_bridge.core.topic_state import (
+    QueueItem,
+    _html_to_preview,
+    _queue_item_to_dict,
+)
 from agy_bridge.telegram.formatters import (
     DiskUsage,
     format_cost_html,
@@ -280,18 +284,14 @@ class BridgeCommandsMixin:
                     )
                     return
                 existing.append(
-                    {
-                        "kind": "compact",
-                        "text": arg,
-                        "steered": False,
-                        "resume_count": 0,
-                        "resumed": False,
-                        "quota_auto_resume": True,
-                        "quota_retry_count": 0,
-                        "raw_prompt": None,
-                        "source_msgs": [dict(m) for m in compact_source_msgs],
-                        "text_prefix": None,
-                    }
+                    _queue_item_to_dict(
+                        QueueItem(
+                            kind="compact",
+                            thread_id=tid,
+                            text=arg,
+                            source_msgs=[dict(m) for m in compact_source_msgs],
+                        )
+                    )
                 )
                 self.store.set_topic_queue(tid, existing)
                 self._log_action(
@@ -501,25 +501,14 @@ class BridgeCommandsMixin:
                     "auto_resume": schedule,
                 }
                 queued_cnt = len(self.store.list_topic_queues().get(tid, ()))
-                updated_html = self._format_quota_hold_html(updated_hold, queued_cnt)
                 if cq.message:
-                    await edit_message_safe(
-                        self.app.bot,
-                        self.config.allowed_chat_id,
-                        cq.message.message_id,
-                        updated_html,
-                        parse_mode="HTML",
-                        reply_markup=self._quota_hold_markup(tid, schedule),
-                    )
-                    preview_txt = _html_to_preview(updated_html)
-                    self._record_sent_message(
-                        cq.message,
+                    await self._refresh_quota_hold_notice(
                         tid,
-                        "bot (bridge)",
-                        preview_txt,
-                        kind="text",
-                        full_text=preview_txt,
-                        edited=True,
+                        updated_hold,
+                        queued_cnt,
+                        notice_msg_id=cq.message.message_id,
+                        fallback_msg=cq.message,
+                        record_edit=True,
                     )
                 await cq.answer(
                     "Auto-resume scheduled!"
@@ -733,19 +722,9 @@ class BridgeCommandsMixin:
                         **hold,
                         "auto_resume": False,
                     }
-                    notice_id = hold.get("notice_msg_id")
-                    if isinstance(notice_id, int):
-                        try:
-                            await edit_message_safe(
-                                self.app.bot,
-                                self.config.allowed_chat_id,
-                                notice_id,
-                                self._format_quota_hold_html(updated_hold, queued_cnt),
-                                parse_mode="HTML",
-                                reply_markup=self._quota_hold_markup(thread_id, False),
-                            )
-                        except Exception:
-                            pass
+                    await self._refresh_quota_hold_notice(
+                        thread_id, updated_hold, queued_cnt
+                    )
                     self._log_action(
                         "cmd_stop",
                         tid=thread_id,

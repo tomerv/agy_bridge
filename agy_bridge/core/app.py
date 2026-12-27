@@ -39,6 +39,7 @@ from agy_bridge.core.quota_holds import QuotaHoldMixin
 from agy_bridge.core.store import SessionStore
 from agy_bridge.core.topic_state import (
     AUTO_RESUME_PROMPT,
+    DEFAULT_QUOTA_AUTO_RESUME,
     MAX_AUTO_RESUME_ATTEMPTS,
     QueueItem,
     TopicQueue,
@@ -1341,7 +1342,7 @@ class AgyBridge(
         turn_kind: str = "prompt",
         resume_count: int = 0,
         raw_prompt: str | None = None,
-        quota_auto_resume: bool = True,
+        quota_auto_resume: bool = DEFAULT_QUOTA_AUTO_RESUME,
         quota_retry_count: int = 0,
         source_msgs: list[dict[str, Any]] | None = None,
         text_prefix: str | None = None,

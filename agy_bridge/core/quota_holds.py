@@ -14,6 +14,7 @@ from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.error import BadRequest
 
 from agy_bridge.core.topic_state import (
+    DEFAULT_QUOTA_AUTO_RESUME,
     MAX_AUTO_RESUME_ATTEMPTS,
     QUOTA_DEFAULT_WAIT_SECONDS,
     QUOTA_RESUME_IN_PROGRESS_PROMPT,
@@ -147,6 +148,54 @@ class QuotaHoldMixin:
                 )
         except Exception:
             pass
+
+    async def _refresh_quota_hold_notice(
+        self,
+        thread_id: int,
+        hold: dict[str, Any],
+        queued_count: int | None = None,
+        *,
+        notice_msg_id: int | None = None,
+        fallback_msg: Any = None,
+        record_edit: bool = False,
+        retry_on_flood: bool = True,
+    ) -> None:
+        target_id = (
+            notice_msg_id if isinstance(notice_msg_id, int) else hold.get("notice_msg_id")
+        )
+        if not isinstance(target_id, int):
+            return
+        q_cnt = (
+            queued_count
+            if queued_count is not None
+            else len(self.store.list_topic_queues().get(thread_id, ()))
+        )
+        updated_html = self._format_quota_hold_html(hold, q_cnt)
+        markup = self._quota_hold_markup(thread_id, bool(hold.get("auto_resume")))
+        try:
+            edited = await edit_message_safe(
+                self.app.bot,
+                self.config.allowed_chat_id,
+                target_id,
+                updated_html,
+                parse_mode="HTML",
+                reply_markup=markup,
+                retry_on_flood=retry_on_flood,
+            )
+            if record_edit and (edited is not None or fallback_msg is not None):
+                preview_txt = _html_to_preview(updated_html)
+                self._record_sent_message(
+                    edited or fallback_msg,
+                    thread_id,
+                    "bot (bridge)",
+                    preview_txt,
+                    kind="text",
+                    full_text=preview_txt,
+                    edited=True,
+                )
+        except Exception:
+            if record_edit:
+                raise
 
     def _cancel_quota_timer(self, thread_id: int) -> None:
         task = self._quota_timers.pop(thread_id, None)
@@ -408,25 +457,17 @@ class QuotaHoldMixin:
                         text_prefix=hold.get("text_prefix"),
                     )
                     self._arm_quota_timer(thread_id, next_reset)
-                    if isinstance(notice_id, int):
-                        updated_hold = self.store.get_quota_hold(thread_id) or {
-                            **hold,
-                            "reset_at": next_reset,
-                            "auto_resume": True,
-                        }
-                        try:
-                            await edit_message_safe(
-                                self.app.bot,
-                                self.config.allowed_chat_id,
-                                notice_id,
-                                self._format_quota_hold_html(
-                                    updated_hold, len(queued_raw)
-                                ),
-                                parse_mode="HTML",
-                                reply_markup=self._quota_hold_markup(thread_id, True),
-                            )
-                        except Exception:
-                            pass
+                    updated_hold = self.store.get_quota_hold(thread_id) or {
+                        **hold,
+                        "reset_at": next_reset,
+                        "auto_resume": True,
+                    }
+                    await self._refresh_quota_hold_notice(
+                        thread_id,
+                        updated_hold,
+                        len(queued_raw),
+                        notice_msg_id=notice_id if isinstance(notice_id, int) else None,
+                    )
                     rearm_wait_s = round(max(0.0, next_reset - time.time()), 1)
                     self._log_action(
                         "quota_hold_rearmed",
@@ -631,7 +672,7 @@ class QuotaHoldMixin:
                 f"Resets in {self._format_wait_short(reset_in_seconds)}."
             ),
             reset_at=time.time() + reset_in_seconds,
-            auto_resume=True,
+            auto_resume=DEFAULT_QUOTA_AUTO_RESUME,
             retry_count=0,
         )
         hold = self.store.get_quota_hold(tid)
