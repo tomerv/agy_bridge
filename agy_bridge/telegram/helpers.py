@@ -33,6 +33,7 @@ PHOTO_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp"}
 AUDIO_EXTENSIONS = {".mp3", ".m4a"}
 MAX_PHOTO_BYTES = 10 * 1024 * 1024
 MAX_BOT_FILE_BYTES = 50 * 1024 * 1024
+TELEGRAM_SAFE_TEXT_LEN = 3900
 
 _MULTI_CODE_RE = re.compile(r"(?<!`)(`{2,})(?!`)([^\n]+?)(?<!`)\1(?!`)")
 _SINGLE_CODE_RE = re.compile(r"`([^`\n]+)`")
@@ -387,7 +388,7 @@ def _scan_fence_state(text: str) -> tuple[str, str] | None:
     return open_fence
 
 
-def split_text(text: str, max_len: int = 3900) -> list[str]:
+def split_text(text: str, max_len: int = TELEGRAM_SAFE_TEXT_LEN) -> list[str]:
     """Split text into chunks <= max_len, preserving boundaries and open code fences."""
     cleaned = text.strip()
     if not cleaned:

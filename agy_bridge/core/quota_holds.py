@@ -13,6 +13,8 @@ from typing import Any
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.error import BadRequest
 
+from agy_bridge.core.store import SENDER_BOT_BRIDGE
+
 from agy_bridge.core.topic_state import (
     DEFAULT_QUOTA_AUTO_RESUME,
     MAX_AUTO_RESUME_ATTEMPTS,
@@ -140,7 +142,7 @@ class QuotaHoldMixin:
                 self._record_sent_message(
                     edited,
                     int(hold["thread_id"]),
-                    "bot (bridge)",
+                    SENDER_BOT_BRIDGE,
                     preview_txt,
                     kind="text",
                     full_text=preview_txt,
@@ -187,7 +189,7 @@ class QuotaHoldMixin:
                 self._record_sent_message(
                     edited or fallback_msg,
                     thread_id,
-                    "bot (bridge)",
+                    SENDER_BOT_BRIDGE,
                     preview_txt,
                     kind="text",
                     full_text=preview_txt,

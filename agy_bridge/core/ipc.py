@@ -15,7 +15,7 @@ from typing import Any
 from telegram import Bot
 from telegram.error import BadRequest
 
-from agy_bridge.core.store import SessionStore
+from agy_bridge.core.store import SENDER_BOT_IPC, SessionStore
 from agy_bridge.core.trace import TraceLogger, format_trace_fields, preview_text
 from agy_bridge.core.workspace import GENERAL_THREAD_ID, WorkspaceManager
 from agy_bridge.telegram.helpers import (
@@ -382,7 +382,7 @@ class BridgeIpcServer:
                             self.store.record_message(
                                 new_id,
                                 thread_id,
-                                "bot (ipc)",
+                                SENDER_BOT_IPC,
                                 old_ref["preview"],
                                 kind=old_ref.get("kind"),
                                 filename=old_ref.get("filename"),
@@ -393,7 +393,7 @@ class BridgeIpcServer:
                             self.store.record_message(
                                 new_id,
                                 thread_id,
-                                "bot (ipc)",
+                                SENDER_BOT_IPC,
                                 f"[copied from #{old_id}]",
                                 copied_from_id=old_id,
                             )
@@ -402,7 +402,7 @@ class BridgeIpcServer:
                         self.store.record_message(
                             new_id,
                             thread_id,
-                            "bot (ipc)",
+                            SENDER_BOT_IPC,
                             "[copied]",
                             kind="copied",
                         )
@@ -475,7 +475,7 @@ class BridgeIpcServer:
                             self.store.record_message(
                                 sent.message_id,
                                 thread_id,
-                                "bot (ipc)",
+                                SENDER_BOT_IPC,
                                 chunk,
                                 kind="text",
                                 full_text=chunk,
@@ -494,7 +494,7 @@ class BridgeIpcServer:
                     self.store.record_message(
                         msg.message_id,
                         thread_id,
-                        "bot (ipc)",
+                        SENDER_BOT_IPC,
                         f"[file: {file_path.name}]",
                         kind=eff_kind,
                         filename=file_path.name,

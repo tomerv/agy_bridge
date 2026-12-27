@@ -36,7 +36,11 @@ from agy_bridge.agy.runner import AgyRunner, AgyTurnResult
 from agy_bridge.core.config import EX_CONFIG, BridgeConfig
 from agy_bridge.core.ipc import BridgeIpcServer
 from agy_bridge.core.quota_holds import QuotaHoldMixin
-from agy_bridge.core.store import SessionStore
+from agy_bridge.core.store import (
+    SENDER_BOT_BRIDGE,
+    SENDER_USER_COMMAND,
+    SessionStore,
+)
 from agy_bridge.core.topic_state import (
     AUTO_RESUME_PROMPT,
     DEFAULT_QUOTA_AUTO_RESUME,
@@ -52,7 +56,11 @@ from agy_bridge.core.topic_state import (
     parse_quota_exceeded,
 )
 from agy_bridge.core.trace import TraceLogger, preview_text
-from agy_bridge.core.workspace import GENERAL_THREAD_ID, WorkspaceManager
+from agy_bridge.core.workspace import (
+    GENERAL_THREAD_ID,
+    WorkspaceManager,
+    default_topic_label,
+)
 from agy_bridge.telegram.commands import BOT_COMMANDS, BridgeCommandsMixin
 from agy_bridge.telegram.context import TelegramContextMixin
 from agy_bridge.telegram.formatters import (
@@ -234,7 +242,7 @@ class AgyBridge(
             self.store.record_message(
                 msg.message_id,
                 tid,
-                "user (bridge command)",
+                SENDER_USER_COMMAND,
                 txt,
                 kind="text",
                 full_text=txt,
@@ -281,7 +289,7 @@ class AgyBridge(
         existing = self.store.get_topic(tid)
         if existing is not None:
             existing_lbl = str(existing.get("label") or "").strip()
-            default_lbl = "General" if tid == GENERAL_THREAD_ID else f"Topic {tid}"
+            default_lbl = default_topic_label(tid)
             if (
                 (authoritative or not existing_lbl or existing_lbl == default_lbl)
                 and clean != existing_lbl
@@ -529,7 +537,7 @@ class AgyBridge(
         text: str,
         *,
         disable_notification: bool = False,
-        sender: str = "bot (bridge)",
+        sender: str = SENDER_BOT_BRIDGE,
     ) -> Any:
         sent = await send_message_safe(
             self.app.bot,
@@ -549,7 +557,7 @@ class AgyBridge(
         *,
         reply_markup: InlineKeyboardMarkup | None = None,
         disable_notification: bool = False,
-        sender: str = "bot (bridge)",
+        sender: str = SENDER_BOT_BRIDGE,
     ) -> Any:
         sent = await send_message_safe(
             self.app.bot,

@@ -11,6 +11,13 @@ from pathlib import Path
 from typing import Any
 
 from agy_bridge.core.config import BridgeConfig
+from agy_bridge.core.store import (
+    SENDER_BOT,
+    SENDER_BOT_IPC,
+    SENDER_USER,
+    SENDER_USER_COMMAND,
+)
+from agy_bridge.core.workspace import resolve_topic_label
 
 
 @dataclass(frozen=True)
@@ -702,7 +709,12 @@ def format_cost_html(
         if show_by_topic and by_topic:
             lines.append("\n<b>By topic</b>")
             for entry in by_topic[:8]:
-                t_lbl = html.escape(str(entry.get("label") or f"Topic {entry.get('thread_id')}"))
+                raw_tid = entry.get("thread_id")
+                t_lbl = html.escape(
+                    resolve_topic_label(raw_tid, entry.get("label"))
+                    if raw_tid is not None
+                    else str(entry.get("label") or "Topic")
+                )
                 t_usd = format_usd(
                     float(entry.get("total_usd") or 0.0),
                     estimated=bool(entry.get("any_estimated")),
@@ -758,11 +770,11 @@ def format_cost_html(
 
 def _format_cost_ref_sender(sender: str | None) -> str:
     s = (sender or "").strip()
-    if s == "user":
+    if s == SENDER_USER:
         return "you"
-    if s in ("bot", "bot (ipc)"):
+    if s in (SENDER_BOT, SENDER_BOT_IPC):
         return "bot"
-    if s == "user (bridge command)":
+    if s == SENDER_USER_COMMAND:
         return "command"
     return s or "message"
 

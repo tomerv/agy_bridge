@@ -17,7 +17,12 @@ from _test_logging import configure_test_logging  # noqa: E402
 
 configure_test_logging()
 
-from agy_bridge.core.workspace import GENERAL_THREAD_ID, WorkspaceManager  # noqa: E402
+from agy_bridge.core.workspace import (  # noqa: E402
+    GENERAL_THREAD_ID,
+    WorkspaceManager,
+    default_topic_label,
+    resolve_topic_label,
+)
 
 
 class WorkspaceManagerTest(unittest.TestCase):
@@ -35,6 +40,14 @@ class WorkspaceManagerTest(unittest.TestCase):
             self.assertIsNone(wm.thread_id_from_cwd(Path(td)))
             self.assertIsNone(wm.thread_id_from_cwd(Path(td) / "topic_notnum"))
             self.assertIsNone(wm.thread_id_from_cwd("/tmp"))
+
+            self.assertEqual(default_topic_label(1), "General")
+            self.assertEqual(default_topic_label(0), "General")
+            self.assertEqual(default_topic_label(None), "General")  # type: ignore[arg-type]
+            self.assertEqual(default_topic_label(42), "Topic 42")
+            self.assertEqual(resolve_topic_label(42, "  News  "), "News")
+            self.assertEqual(resolve_topic_label(42, "   "), "Topic 42")
+            self.assertEqual(resolve_topic_label(1, None), "General")
 
     def test_ensure_workspace_creates_shared_agents_symlink_and_independent_memory(self) -> None:
         with tempfile.TemporaryDirectory() as td:

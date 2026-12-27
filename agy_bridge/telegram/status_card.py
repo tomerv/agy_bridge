@@ -13,6 +13,7 @@ from agy_bridge.core.topic_state import TopicState
 from agy_bridge.core.trace import preview_text
 from agy_bridge.core.workspace import GENERAL_THREAD_ID
 from agy_bridge.telegram.helpers import (
+    TELEGRAM_SAFE_TEXT_LEN,
     chat_action_thread_kwargs,
     edit_message_safe,
     markdown_to_telegram_html,
@@ -63,20 +64,20 @@ class _TurnStatusUpdater:
     @classmethod
     def _render_html(cls, markdown_text: str) -> str:
         text = markdown_text
-        if len(text) > 3900:
+        if len(text) > TELEGRAM_SAFE_TEXT_LEN:
             if "\n" in text:
                 head, last_line = text.rsplit("\n", 1)
                 if last_line.startswith("→ "):
                     footer = f"\n{last_line}"
-                    budget = 3900 - len(footer)
+                    budget = TELEGRAM_SAFE_TEXT_LEN - len(footer)
                     if budget >= 200:
                         text = f"{cls._clean_truncate(head, budget)}{footer}"
                     else:
-                        text = cls._clean_truncate(text, 3900)
+                        text = cls._clean_truncate(text, TELEGRAM_SAFE_TEXT_LEN)
                 else:
-                    text = cls._clean_truncate(text, 3900)
+                    text = cls._clean_truncate(text, TELEGRAM_SAFE_TEXT_LEN)
             else:
-                text = cls._clean_truncate(text, 3900)
+                text = cls._clean_truncate(text, TELEGRAM_SAFE_TEXT_LEN)
         return markdown_to_telegram_html(text)
 
     def _cancel_typing_task(self) -> None:

@@ -9,6 +9,18 @@ from pathlib import Path
 
 GENERAL_THREAD_ID = 1
 
+
+def default_topic_label(thread_id: int) -> str:
+    """Return the canonical fallback label for a Telegram forum topic ID."""
+    tid = WorkspaceManager.normalize_thread_id(thread_id)
+    return "General" if tid == GENERAL_THREAD_ID else f"Topic {tid}"
+
+
+def resolve_topic_label(thread_id: int, label: str | None = None) -> str:
+    """Return a trimmed topic label, falling back to `default_topic_label`."""
+    clean = label.strip() if isinstance(label, str) else ""
+    return clean or default_topic_label(thread_id)
+
 _SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
 _AGENTS_TEMPLATE_PATH = Path(__file__).resolve().parents[2] / "AGENTS.template.md"
 

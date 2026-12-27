@@ -12,6 +12,14 @@ from pathlib import Path
 from typing import Any
 
 from agy_bridge.core.topic_state import DEFAULT_QUOTA_AUTO_RESUME
+from agy_bridge.core.workspace import default_topic_label, resolve_topic_label
+
+SENDER_USER = "user"
+SENDER_BOT = "bot"
+SENDER_BOT_BRIDGE = "bot (bridge)"
+SENDER_BOT_IPC = "bot (ipc)"
+SENDER_BOT_NOTIFY = "bot (notify)"
+SENDER_USER_COMMAND = "user (bridge command)"
 
 MAX_MESSAGES_PER_TOPIC = 5000
 MAX_FULL_TEXT_CHARS = 4096
@@ -252,7 +260,7 @@ class SessionStore:
         now = time.time()
         tid = int(thread_id)
         ws = str(workspace_dir)
-        default_label = "General" if tid == 1 else f"Topic {tid}"
+        default_label = default_topic_label(tid)
         clean = label.strip() if isinstance(label, str) and label.strip() else ""
         with self._lock:
             existing = self.get_topic(tid)
@@ -1333,8 +1341,7 @@ class SessionStore:
                 any_estimated = True
 
             tid = int(row["thread_id"])
-            raw_lbl = str(row["topic_label"] or "").strip()
-            t_label = raw_lbl or ("General" if tid == 1 else f"Topic {tid}")
+            t_label = resolve_topic_label(tid, str(row["topic_label"] or ""))
             t_entry = by_topic_map.get(tid)
             if t_entry is None:
                 t_entry = {
@@ -1591,14 +1598,14 @@ class SessionStore:
             else None
         )
 
-        if sender in ("bot (bridge)", "bot (notify)"):
+        if sender in (SENDER_BOT_BRIDGE, SENDER_BOT_NOTIFY):
             return {
                 "status": "not_a_turn",
                 "turn": None,
                 "message": eff_msg,
                 "earliest_turn_at": earliest_turn_at,
             }
-        if sender == "user (bridge command)":
+        if sender == SENDER_USER_COMMAND:
             low_preview = preview.strip().lower()
             cmd_tok = low_preview.split(None, 1)[0] if low_preview else ""
             if cmd_tok == "/compact" or cmd_tok.startswith("/compact@"):
@@ -1610,9 +1617,9 @@ class SessionStore:
                     "message": eff_msg,
                     "earliest_turn_at": earliest_turn_at,
                 }
-        elif sender == "user":
+        elif sender == SENDER_USER:
             want_kind = "prompt"
-        elif sender in ("bot", "bot (ipc)"):
+        elif sender in (SENDER_BOT, SENDER_BOT_IPC):
             want_kind = None
         else:
             return {
@@ -1661,7 +1668,7 @@ class SessionStore:
                     if best_dist is None or dist < best_dist:
                         best_dist = dist
                         matched_turn = turn
-        elif sender == "bot (ipc)":
+        elif sender == SENDER_BOT_IPC:
             for s, f, turn in windows:
                 if s - 1.0 <= msg_ts <= f + 1.0:
                     matched_turn = turn

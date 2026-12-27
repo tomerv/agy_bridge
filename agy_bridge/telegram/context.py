@@ -5,6 +5,13 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
+from agy_bridge.core.store import (
+    SENDER_BOT,
+    SENDER_BOT_BRIDGE,
+    SENDER_BOT_IPC,
+    SENDER_USER,
+    SENDER_USER_COMMAND,
+)
 from agy_bridge.telegram.helpers import (
     extract_message_text,
     extract_quote_text,
@@ -908,22 +915,22 @@ class TelegramContextMixin:
         id_tag = f"#{reply_mid}" if isinstance(reply_mid, int) else "unknown id"
         if ref is not None:
             sender = str(ref.get("sender") or "")
-            if sender == "bot (bridge)":
+            if sender == SENDER_BOT_BRIDGE:
                 sender_label = (
                     f"a bridge message ({id_tag}, not previously seen by you)"
                 )
                 unseen = True
-            elif sender == "user (bridge command)" or (
-                sender == "user" and is_slash_cmd
+            elif sender == SENDER_USER_COMMAND or (
+                sender == SENDER_USER and is_slash_cmd
             ):
                 sender_label = (
                     f"their own command handled by the bridge ({id_tag}, not previously seen by you)"
                 )
                 unseen = True
-            elif sender == "bot (ipc)":
+            elif sender == SENDER_BOT_IPC:
                 sender_label = f"a bot/IPC notification message ({id_tag})"
                 unseen = True
-            elif sender == "bot":
+            elif sender == SENDER_BOT:
                 sender_label = f"your earlier message ({id_tag})"
                 unseen = False
             else:

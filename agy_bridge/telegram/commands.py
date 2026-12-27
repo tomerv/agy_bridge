@@ -17,11 +17,13 @@ import psutil
 from telegram import BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import ContextTypes
 
+from agy_bridge.core.store import SENDER_BOT_BRIDGE, SENDER_USER_COMMAND
 from agy_bridge.core.topic_state import (
     QueueItem,
     _html_to_preview,
     _queue_item_to_dict,
 )
+from agy_bridge.core.workspace import resolve_topic_label
 from agy_bridge.telegram.formatters import (
     DiskUsage,
     format_cost_html,
@@ -429,7 +431,7 @@ class BridgeCommandsMixin:
             self.store.record_message(
                 msg.message_id,
                 tid,
-                "user (bridge command)",
+                SENDER_USER_COMMAND,
                 text,
                 kind="text",
                 full_text=text,
@@ -622,7 +624,7 @@ class BridgeCommandsMixin:
                 self._record_sent_message(
                     cq.message,
                     tid,
-                    "bot (bridge)",
+                    SENDER_BOT_BRIDGE,
                     preview_txt,
                     kind="text",
                     full_text=preview_txt,
@@ -871,7 +873,7 @@ class BridgeCommandsMixin:
         ws = self._ensure_topic_provisioned(thread_id)
         topic_row = self.store.get_topic(thread_id) or {}
         state = self.topics.get(thread_id)
-        label = str(topic_row.get("label") or ("General" if thread_id == 1 else f"Topic {thread_id}"))
+        label = resolve_topic_label(thread_id, topic_row.get("label"))
         model_spec = topic_row.get("model_spec")
         model_label = (
             str(model_spec.get("label"))
@@ -1117,7 +1119,7 @@ class BridgeCommandsMixin:
                         self.store.record_message(
                             status_msg_id,
                             thread_id,
-                            "bot (bridge)",
+                            SENDER_BOT_BRIDGE,
                             preview,
                             kind="text",
                             full_text=preview,
@@ -1232,9 +1234,7 @@ class BridgeCommandsMixin:
         t0 = time.monotonic()
         self._ensure_topic_provisioned(thread_id)
         topic_row = self.store.get_topic(thread_id) or {}
-        label = str(
-            topic_row.get("label") or ("General" if thread_id == 1 else f"Topic {thread_id}")
-        )
+        label = resolve_topic_label(thread_id, topic_row.get("label"))
         mode = arg.strip().lower()
         now_ts = time.time()
         if mode in ("", "24h", "1d"):
@@ -1338,10 +1338,7 @@ class BridgeCommandsMixin:
         if status in ("exact", "timestamp") and isinstance(turn, dict):
             turn_tid = int(turn["thread_id"])
             topic_row = self.store.get_topic(turn_tid) or {}
-            label = str(
-                topic_row.get("label")
-                or ("General" if turn_tid == 1 else f"Topic {turn_tid}")
-            )
+            label = resolve_topic_label(turn_tid, topic_row.get("label"))
             text = format_turn_cost_html(
                 turn=turn,
                 topic_label=label,

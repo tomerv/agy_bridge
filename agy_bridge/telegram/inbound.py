@@ -20,7 +20,7 @@ from agy_bridge.core.topic_state import (
     _render_prompt_from_parts,
 )
 from agy_bridge.core.trace import preview_text
-from agy_bridge.core.workspace import GENERAL_THREAD_ID
+from agy_bridge.core.workspace import GENERAL_THREAD_ID, resolve_topic_label
 from agy_bridge.telegram.context import _format_local_ts
 from agy_bridge.telegram.helpers import (
     extract_message_metadata,
@@ -58,7 +58,7 @@ class BridgeInboundMixin:
                 self.store.set_topic_model(thread_id, spec)
                 created_model = str(spec.get("preset") or spec.get("model") or "")
                 note = (
-                    f"🆕 Topic <b>{html.escape(topic_label or f'Topic {thread_id}')}</b> ready.\n"
+                    f"🆕 Topic <b>{html.escape(resolve_topic_label(thread_id, topic_label))}</b> ready.\n"
                     f"🧠 Model: <b>{html.escape(spec['label'])}</b>"
                 )
                 if reason:
