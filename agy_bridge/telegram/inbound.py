@@ -611,6 +611,7 @@ class BridgeInboundMixin:
         elif label and not buf.label:
             buf.label = label
         buf.messages.append(message)
+        self._cancel_idle_restart_timer()
         if buf.flush_task is not None and not buf.flush_task.done():
             buf.flush_task.cancel()
 
@@ -620,10 +621,13 @@ class BridgeInboundMixin:
             except asyncio.CancelledError:
                 return
             popped = self._batches.pop(key, None)
-            if popped and popped.messages:
-                await self._enqueue_user_messages(
-                    popped.thread_id, popped.messages, label=popped.label
-                )
+            try:
+                if popped and popped.messages:
+                    await self._enqueue_user_messages(
+                        popped.thread_id, popped.messages, label=popped.label
+                    )
+            finally:
+                self._maybe_schedule_idle_restart()
 
         buf.flush_task = asyncio.create_task(_flush())
 
@@ -868,6 +872,7 @@ class BridgeInboundMixin:
             return
 
         state = self._get_topic_state(thread_id)
+        self._cancel_idle_restart_timer()
         if self.config.mid_turn_mode == "send-immediately" and state.turn_busy:
             if state.active_kind == "compact":
                 self._log_action(

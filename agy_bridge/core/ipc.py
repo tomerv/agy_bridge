@@ -83,6 +83,7 @@ class BridgeIpcServer:
         simulate_quota_hold_fn: Callable[..., Awaitable[dict[str, Any]]] | None = None,
         message_exists_fn: Callable[[int], Awaitable[bool]] | None = None,
         get_topic_runtime_fn: Callable[[int], dict[str, Any]] | None = None,
+        manage_idle_restart_fn: Callable[..., Awaitable[dict[str, Any]]] | None = None,
         trace: TraceLogger | None = None,
     ) -> None:
         self.sock_path = sock_path
@@ -96,6 +97,7 @@ class BridgeIpcServer:
         self._simulate_quota_hold = simulate_quota_hold_fn
         self._message_exists_fn = message_exists_fn
         self._get_topic_runtime = get_topic_runtime_fn
+        self._manage_idle_restart = manage_idle_restart_fn
         self._trace = trace
         self._server: asyncio.AbstractServer | None = None
 
@@ -614,6 +616,45 @@ class BridgeIpcServer:
                     "silent": silent,
                 }
                 resp = {"ok": True, "thread_id": thread_id, "files_sent": files_sent}
+            elif action == "restart":
+                if self._manage_idle_restart is None:
+                    raise ValueError("restart is not configured")
+                mode = str(req.get("mode") or "when_idle").strip().lower()
+                if mode == "status":
+                    res = await self._manage_idle_restart(mode="status")
+                elif mode == "cancel":
+                    res = await self._manage_idle_restart(mode="cancel")
+                elif mode in ("when_idle", "schedule", "idle"):
+                    notify = bool(req.get("notify", True))
+                    notify_tids: list[int] = []
+                    if notify:
+                        raw_topics = req.get("topics")
+                        if isinstance(raw_topics, list) and raw_topics:
+                            for raw_t in raw_topics:
+                                resolved = self.resolve_thread_id(raw_t, None)
+                                if resolved not in notify_tids:
+                                    notify_tids.append(resolved)
+                        else:
+                            notify_tids = [
+                                self.resolve_thread_id(
+                                    req.get("topic"), req.get("cwd")
+                                )
+                            ]
+                    check_update = not bool(req.get("skip_update", False))
+                    res = await self._manage_idle_restart(
+                        mode="schedule",
+                        notify_thread_ids=notify_tids,
+                        check_update=check_update,
+                    )
+                    log_tid = notify_tids[0] if len(notify_tids) == 1 else None
+                else:
+                    raise ValueError(f"Unsupported restart mode: {mode!r}")
+                summary = {
+                    "mode": mode,
+                    "pending": res.get("pending"),
+                    "notify_count": len(res.get("notify_thread_ids") or ()),
+                }
+                resp = {"ok": True, **res}
             elif action == "simulate_quota_hold":
                 if self._simulate_quota_hold is None:
                     raise ValueError("simulate_quota_hold is not configured")

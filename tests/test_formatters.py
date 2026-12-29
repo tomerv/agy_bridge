@@ -588,6 +588,7 @@ class FormattersAndModelsTest(unittest.TestCase):
                 sessions=2,
             ),
             update_check_summary="every 4h (next in 2h 10m)",
+            pending_restart_summary="pending when quiet (waiting on 1 active turn · notifying General)",
             quota_hold_summary="paused (auto-resume in 45m)",
         )
         self.assertIn("<b>🤖 Bridge &amp; agy</b>", healthy)
@@ -601,6 +602,10 @@ class FormattersAndModelsTest(unittest.TestCase):
             healthy,
         )
         self.assertIn("<b>Updates:</b> every 4h (next in 2h 10m)", healthy)
+        self.assertIn(
+            "<b>Restart:</b> ⏳ pending when quiet (waiting on 1 active turn · notifying General)",
+            healthy,
+        )
         self.assertIn("<b>Quota hold:</b> ⏸️ paused (auto-resume in 45m)", healthy)
 
         stale = format_status_html(
@@ -641,6 +646,7 @@ class FormattersAndModelsTest(unittest.TestCase):
         )
         self.assertIn("<b>agy CLI:</b> <i>unknown</i>", cli_mode)
         self.assertIn("<b>agy ACP:</b> <i>disabled (CLI mode)</i>", cli_mode)
+        self.assertNotIn("<b>Restart:</b>", cli_mode)
 
     def test_format_cost_status_spend_and_usage_footer(self) -> None:
         self.assertEqual(format_usd(0.0), "$0.00")

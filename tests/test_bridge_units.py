@@ -425,6 +425,153 @@ class DeliverFinalMessageTest(unittest.IsolatedAsyncioTestCase):
             await updater3.stop()
             self.bridge.config.status_throttle = 0.05
 
+    async def test_idle_restart_delays_for_active_and_regular_queue_ignores_quota_hold_and_notifies_all_topics(self) -> None:
+        from agy_bridge.core.topic_state import _PendingBatch
+
+        self.bridge._idle_restart_grace_seconds = 0.03
+        self.bridge._ensure_topic_provisioned(GENERAL_THREAD_ID, label="General")
+        self.bridge._ensure_topic_provisioned(42, label="Alpha")
+        self.bridge._ensure_topic_provisioned(77, label="Beta")
+        self.bridge._ensure_topic_provisioned(99, label="Held")
+
+        # Quota-held topic with queued messages must NOT block idle restart.
+        self.bridge.store.upsert_quota_hold(
+            99,
+            kind="prompt",
+            prompt="paused prompt",
+            steered=False,
+            had_work=False,
+            outbox_snap=None,
+            quota_group="Gemini Models",
+            reset_at=time.time() + 3600.0,
+            auto_resume=True,
+            retry_count=0,
+            notice_msg_id=None,
+            reason_text="Quota reached",
+        )
+        self.bridge.store.set_topic_queue(99, [{"kind": "prompt", "text": "held follow-up"}])
+
+        # Active turn + regular queued item + pending batch DO block idle restart.
+        state42 = TopicState(thread_id=42)
+        state42.turn_busy = True
+        await state42.queue.put(QueueItem(kind="prompt", thread_id=42, text="regular queued"))
+        self.bridge.topics[42] = state42
+        self.bridge._batches[("text", 77)] = _PendingBatch(thread_id=77)
+
+        fake_proc = mock.MagicMock()
+        fake_proc.returncode = 0
+        fake_proc.communicate = mock.AsyncMock(return_value=(b"", b""))
+
+        try:
+            with (
+                mock.patch.object(self.bridge, "_send_html", new=mock.AsyncMock()),
+                mock.patch.object(self.bridge, "_send_plain", new=mock.AsyncMock()) as send_plain,
+                mock.patch.object(
+                    self.bridge.runner,
+                    "update_agy",
+                    new=mock.AsyncMock(
+                        return_value=AgyUpdateResult(
+                            ok=True, updated=False, before_version="1.6.2", after_version="1.6.2"
+                        )
+                    ),
+                ),
+                mock.patch(
+                    "agy_bridge.telegram.commands.asyncio.create_subprocess_exec",
+                    new=mock.AsyncMock(return_value=fake_proc),
+                ) as sub_mock,
+            ):
+                # Trigger from two topics: /restart idle on 42 and IPC restart on 77.
+                await self.bridge._cmd_restart_idle(42)
+                ipc_res = await self.bridge._manage_idle_restart(
+                    mode="schedule", notify_thread_ids=[77], check_update=True
+                )
+                self.assertTrue(ipc_res["already_pending"])
+                self.assertEqual(ipc_res["notify_thread_ids"], [42, 77])
+                self.assertEqual(
+                    ipc_res["blockers"],
+                    {"active_turns": 1, "queued_items": 1, "pending_batches": 1},
+                )
+                summary = self.bridge._format_pending_restart_summary()
+                assert summary is not None
+                self.assertIn("pending when quiet", summary)
+                self.assertIn("Alpha, Beta", summary)
+
+                await asyncio.sleep(0.06)
+                sub_mock.assert_not_awaited()
+
+                # Cancel clears pending restart cleanly.
+                await self.bridge._cmd_restart_cancel(42)
+                self.assertFalse(self.bridge._idle_restart_pending)
+                self.assertIsNone(self.bridge._format_pending_restart_summary())
+
+                # Re-schedule; clear regular blockers, keeping quota-held topic 99 untouched.
+                await self.bridge._manage_idle_restart(
+                    mode="schedule", notify_thread_ids=[42, 77], check_update=True
+                )
+                self.bridge._batches.clear()
+                await state42.queue.get()
+                state42.turn_busy = False
+
+                # Simulate new turn arriving during update_agy check -> defers restart!
+                orig_update = self.bridge.runner.update_agy
+                update_entered = asyncio.Event()
+                allow_update_finish = asyncio.Event()
+
+                async def _slow_update(**kwargs: object) -> AgyUpdateResult:
+                    update_entered.set()
+                    await allow_update_finish.wait()
+                    return await orig_update(**kwargs)
+
+                with mock.patch.object(self.bridge.runner, "update_agy", side_effect=_slow_update):
+                    self.bridge._maybe_schedule_idle_restart()
+                    await asyncio.wait_for(update_entered.wait(), timeout=1.0)
+                    state42.turn_busy = True
+                    allow_update_finish.set()
+                    await asyncio.sleep(0.06)
+                    self.assertTrue(self.bridge._idle_restart_pending)
+                    sub_mock.assert_not_awaited()
+
+                    # Once that new turn completes, idle restart fires and notifies both 42 and 77.
+                    state42.turn_busy = False
+                    self.bridge._maybe_schedule_idle_restart()
+                    await asyncio.sleep(0.08)
+
+                sub_mock.assert_awaited_once()
+                self.assertTrue(self.bridge._stop_event.is_set())
+                notice_raw = self.bridge.store.get_meta("pending_startup_notice")
+                assert notice_raw is not None
+                notice = json.loads(notice_raw)
+                self.assertEqual(notice["thread_ids"], [42, 77])
+
+                send_plain.reset_mock()
+                await self.bridge._deliver_pending_startup_notice()
+                self.assertEqual(
+                    [c.args for c in send_plain.await_args_list],
+                    [
+                        (42, "✅ Bridge restarted and reconnected."),
+                        (77, "✅ Bridge restarted and reconnected."),
+                    ],
+                )
+
+                # --no-notify stores empty thread_ids and sends no startup message.
+                self.bridge._stop_event.clear()
+                send_plain.reset_mock()
+                res_silent = await self.bridge._manage_idle_restart(
+                    mode="schedule", notify_thread_ids=[], check_update=False
+                )
+                self.assertEqual(res_silent["notify_thread_ids"], [])
+                await asyncio.sleep(0.08)
+                self.assertTrue(self.bridge._stop_event.is_set())
+                silent_notice = json.loads(
+                    self.bridge.store.get_meta("pending_startup_notice") or "{}"
+                )
+                self.assertEqual(silent_notice["thread_ids"], [])
+                await self.bridge._deliver_pending_startup_notice()
+                send_plain.assert_not_awaited()
+        finally:
+            self.bridge._batches.clear()
+            self.bridge.topics.pop(42, None)
+
     async def test_ipc_list_active_turns_and_topics_active_filter(self) -> None:
         self.bridge._ensure_topic_provisioned(GENERAL_THREAD_ID, label="General")
         self.bridge._ensure_topic_provisioned(42, label="Synth")

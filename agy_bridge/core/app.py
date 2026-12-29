@@ -13,6 +13,7 @@ import signal
 import socket
 import sys
 import time
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
@@ -60,6 +61,7 @@ from agy_bridge.core.workspace import (
     GENERAL_THREAD_ID,
     WorkspaceManager,
     default_topic_label,
+    resolve_topic_label,
 )
 from agy_bridge.telegram.commands import BOT_COMMANDS, BridgeCommandsMixin
 from agy_bridge.telegram.context import TelegramContextMixin
@@ -133,6 +135,14 @@ class AgyBridge(
         self._known_polls: dict[str, tuple[int, str, list[str]]] = {}
         self.bot_username = ""
         self._stop_event = asyncio.Event()
+        self._idle_restart_pending: bool = False
+        self._idle_restart_notify_tids: list[int] = []
+        self._idle_restart_check_update: bool = True
+        self._idle_restart_grace_seconds: float = 1.5
+        self._idle_restart_task: asyncio.Task[None] | None = None
+        self._idle_restart_update_extra: dict[str, Any] | None = None
+        self._restart_lock = asyncio.Lock()
+        self._restarting: bool = False
         self._last_update_id: int | None = None
         raw_last = self.store.get_meta("last_update_id")
         if raw_last and raw_last.lstrip("-").isdigit():
@@ -155,6 +165,7 @@ class AgyBridge(
             simulate_quota_hold_fn=self._simulate_quota_hold,
             message_exists_fn=self._message_exists_in_telegram,
             get_topic_runtime_fn=self._get_topic_runtime,
+            manage_idle_restart_fn=self._manage_idle_restart,
             trace=self.trace,
         )
         self._register_handlers()
@@ -697,9 +708,184 @@ class AgyBridge(
         finally:
             self._next_update_check_at = None
 
+    def _idle_restart_blockers(self) -> dict[str, int]:
+        quota_hold_tids = {h["thread_id"] for h in self.store.list_quota_holds()}
+        active_tids = {int(r["thread_id"]) for r in self.store.list_active_turns()}
+        queued_count = 0
+        counted_queue_tids: set[int] = set()
+        for tid, state in self.topics.items():
+            if state.turn_busy:
+                active_tids.add(tid)
+            if tid in quota_hold_tids:
+                continue
+            qlen = state.queue.qsize() + len(state.carried_prompts)
+            if qlen > 0:
+                queued_count += qlen
+                counted_queue_tids.add(tid)
+        for tid, raw_items in self.store.list_topic_queues().items():
+            if tid in quota_hold_tids or tid in counted_queue_tids:
+                continue
+            if raw_items:
+                queued_count += len(raw_items)
+        return {
+            "active_turns": len(active_tids),
+            "queued_items": queued_count,
+            "pending_batches": len(self._batches),
+        }
+
+    def _is_idle_for_restart(self, blockers: dict[str, int] | None = None) -> bool:
+        effective = blockers if blockers is not None else self._idle_restart_blockers()
+        return all(v == 0 for v in effective.values())
+
+    @staticmethod
+    def _format_idle_blockers(blockers: dict[str, int]) -> str:
+        parts: list[str] = []
+        active = int(blockers.get("active_turns") or 0)
+        queued = int(blockers.get("queued_items") or 0)
+        batches = int(blockers.get("pending_batches") or 0)
+        if active:
+            parts.append(f"{active} active {'turn' if active == 1 else 'turns'}")
+        if queued:
+            parts.append(f"{queued} queued")
+        if batches:
+            parts.append(f"{batches} pending {'batch' if batches == 1 else 'batches'}")
+        return ", ".join(parts) if parts else "settling"
+
+    def _format_pending_restart_summary(self) -> str | None:
+        if not self._idle_restart_pending:
+            return None
+        blockers = self._idle_restart_blockers()
+        wait_part = (
+            f"waiting on {self._format_idle_blockers(blockers)}"
+            if not self._is_idle_for_restart(blockers)
+            else "settling (idle)"
+        )
+        if self._idle_restart_notify_tids:
+            labels: list[str] = []
+            for tid in self._idle_restart_notify_tids:
+                topic_row = self.store.get_topic(tid)
+                labels.append(
+                    resolve_topic_label(
+                        tid, topic_row["label"] if topic_row else None
+                    )
+                )
+            notify_part = "notifying " + ", ".join(labels)
+        else:
+            notify_part = "no post-restart notice"
+        return f"pending when quiet ({wait_part} · {notify_part})"
+
+    def _cancel_idle_restart_timer(self) -> None:
+        task = self._idle_restart_task
+        if task is not None and not task.done() and task is not asyncio.current_task():
+            task.cancel()
+        self._idle_restart_task = None
+
+    def _maybe_schedule_idle_restart(self) -> None:
+        if not self._idle_restart_pending or self._stop_event.is_set() or self._restarting:
+            return
+        blockers = self._idle_restart_blockers()
+        if not self._is_idle_for_restart(blockers):
+            self._cancel_idle_restart_timer()
+            return
+        if self._idle_restart_task is not None and not self._idle_restart_task.done():
+            return
+        self._idle_restart_task = asyncio.create_task(
+            self._run_idle_restart_after_grace()
+        )
+
+    async def _run_idle_restart_after_grace(self) -> None:
+        try:
+            if self._idle_restart_grace_seconds > 0:
+                await asyncio.sleep(self._idle_restart_grace_seconds)
+        except asyncio.CancelledError:
+            return
+        finally:
+            if self._idle_restart_task is asyncio.current_task():
+                self._idle_restart_task = None
+        if not self._idle_restart_pending or self._stop_event.is_set() or self._restarting:
+            return
+        blockers = self._idle_restart_blockers()
+        if not self._is_idle_for_restart(blockers):
+            self._log_action(
+                "idle_restart_deferred", after_update_check=False, **blockers
+            )
+            return
+        await self._execute_idle_restart()
+
+    async def _manage_idle_restart(
+        self,
+        *,
+        mode: str = "schedule",
+        notify_thread_ids: Sequence[int] | None = None,
+        check_update: bool = True,
+    ) -> dict[str, Any]:
+        if mode == "status":
+            return {
+                "pending": self._idle_restart_pending,
+                "notify_thread_ids": list(self._idle_restart_notify_tids),
+                "check_update": self._idle_restart_check_update,
+                "blockers": self._idle_restart_blockers(),
+                "summary": self._format_pending_restart_summary(),
+            }
+        if mode == "cancel":
+            was_pending = self._idle_restart_pending
+            self._idle_restart_pending = False
+            self._idle_restart_notify_tids.clear()
+            self._idle_restart_update_extra = None
+            self._cancel_idle_restart_timer()
+            if was_pending:
+                self._log_action("idle_restart_cancelled")
+            return {
+                "pending": False,
+                "cancelled": was_pending,
+                "notify_thread_ids": [],
+                "blockers": self._idle_restart_blockers(),
+                "summary": None,
+            }
+        if mode != "schedule":
+            raise ValueError(f"Unsupported restart mode: {mode!r}")
+
+        already_pending = self._idle_restart_pending
+        self._idle_restart_pending = True
+        for raw_tid in notify_thread_ids or ():
+            norm_tid = self.workspaces.normalize_thread_id(raw_tid)
+            if norm_tid not in self._idle_restart_notify_tids:
+                self._idle_restart_notify_tids.append(norm_tid)
+        if not already_pending:
+            self._idle_restart_check_update = bool(check_update)
+        else:
+            self._idle_restart_check_update = self._idle_restart_check_update or bool(
+                check_update
+            )
+        blockers = self._idle_restart_blockers()
+        self._log_action(
+            "idle_restart_scheduled",
+            already_pending=already_pending,
+            notify_thread_ids=list(self._idle_restart_notify_tids),
+            check_update=self._idle_restart_check_update,
+            **blockers,
+        )
+        self._maybe_schedule_idle_restart()
+        return {
+            "pending": True,
+            "already_pending": already_pending,
+            "notify_thread_ids": list(self._idle_restart_notify_tids),
+            "check_update": self._idle_restart_check_update,
+            "blockers": blockers,
+            "summary": self._format_pending_restart_summary(),
+        }
+
     async def stop(self) -> None:
         self._stop_event.set()
         self._cancel_all_batches()
+        if self._idle_restart_task is not None:
+            if not self._idle_restart_task.done():
+                self._idle_restart_task.cancel()
+            try:
+                await self._idle_restart_task
+            except asyncio.CancelledError:
+                pass
+            self._idle_restart_task = None
         if self._update_check_task is not None:
             if not self._update_check_task.done():
                 self._update_check_task.cancel()
@@ -908,7 +1094,14 @@ class AgyBridge(
             info = json.loads(raw)
         except json.JSONDecodeError:
             return None
-        thread_id = self.workspaces.normalize_thread_id(info.get("thread_id"))
+        if isinstance(info.get("thread_ids"), list):
+            target_tids: list[int] = []
+            for raw_tid in info["thread_ids"]:
+                norm = self.workspaces.normalize_thread_id(raw_tid)
+                if norm not in target_tids:
+                    target_tids.append(norm)
+        else:
+            target_tids = [self.workspaces.normalize_thread_id(info.get("thread_id"))]
         kind = str(info.get("kind") or "restart")
         if kind == "reboot":
             msg = "✅ Reboot complete — bridge reconnected and ready."
@@ -929,13 +1122,19 @@ class AgyBridge(
             msg = f"✅ Bridge restarted and reconnected (agy update check failed: {first_line})."
         else:
             msg = "✅ Bridge restarted and reconnected."
-        try:
-            await self._send_plain(thread_id, msg)
-            self._log_action("startup_notice_sent", tid=thread_id, kind=kind)
+        if not target_tids:
             return kind
-        except TelegramError as exc:
-            LOGGER.warning("Failed to deliver startup notice: %s", exc)
-            return None
+        sent_any = False
+        for thread_id in target_tids:
+            try:
+                await self._send_plain(thread_id, msg)
+                self._log_action("startup_notice_sent", tid=thread_id, kind=kind)
+                sent_any = True
+            except TelegramError as exc:
+                LOGGER.warning(
+                    "Failed to deliver startup notice to topic %s: %s", thread_id, exc
+                )
+        return kind if sent_any else None
 
     async def _notify_if_host_rebooted(self, *, handled_reboot: bool = False) -> bool:
         """Alert General when Linux boot_id changes outside a handled /reboot turn."""
@@ -1349,6 +1548,7 @@ class AgyBridge(
                 state.ipc_msg_ids_this_turn.clear()
                 state.active_source_msg_ids.clear()
                 state.active_wall_started_at = None
+                self._maybe_schedule_idle_restart()
 
     async def _execute_agy_turn(
         self,

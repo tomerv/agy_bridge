@@ -23,7 +23,7 @@ from agy_bridge.core.topic_state import (
     _html_to_preview,
     _queue_item_to_dict,
 )
-from agy_bridge.core.workspace import resolve_topic_label
+from agy_bridge.core.workspace import GENERAL_THREAD_ID, resolve_topic_label
 from agy_bridge.telegram.formatters import (
     DiskUsage,
     format_cost_html,
@@ -61,7 +61,7 @@ BOT_COMMANDS = [
     BotCommand("usage", "Show model quota usage (/usage raw for raw JSON)"),
     BotCommand("cost", "Show estimated API $ cost (24h, 7d, 30d, topic, all)"),
     BotCommand("model", "View or switch the model / Orchestrator pair for this topic"),
-    BotCommand("restart", "Update agy (if available) and restart the service"),
+    BotCommand("restart", "Restart the bridge now (/restart idle to wait until quiet, /restart cancel)"),
     BotCommand("reboot", "Reboot the machine hosting the service"),
 ]
 
@@ -342,6 +342,7 @@ class BridgeCommandsMixin:
                 )
                 return
         busy_or_queued = state.turn_busy or not state.queue.empty()
+        self._cancel_idle_restart_timer()
         ctrl_action = "queued" if busy_or_queued else "immediate"
         self._log_action(
             "control_enqueued",
@@ -401,7 +402,18 @@ class BridgeCommandsMixin:
 
     async def _on_cmd_restart(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if (tid := self._authorized_thread(update)) is not None:
-            await self._cmd_restart(tid)
+            arg = " ".join(context.args).strip().lower() if context.args else ""
+            if arg in ("", "now"):
+                await self._cmd_restart(tid)
+            elif arg in ("idle", "when-idle", "when_idle", "quiet", "wait"):
+                await self._cmd_restart_idle(tid)
+            elif arg in ("cancel", "abort", "off"):
+                await self._cmd_restart_cancel(tid)
+            else:
+                await self._send_html(
+                    tid,
+                    "Usage: <code>/restart</code> (now), <code>/restart idle</code> (when quiet), or <code>/restart cancel</code>.",
+                )
 
     async def _on_cmd_reboot(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if (tid := self._authorized_thread(update)) is not None:
@@ -785,6 +797,8 @@ class BridgeCommandsMixin:
                 )
                 extra = f" (cleared {cleared_q} queued item(s))" if cleared_q else ""
                 await self._send_plain(thread_id, f"🛑 Cancelled quota hold{extra}.")
+                if clear_queue:
+                    self._maybe_schedule_idle_restart()
                 return
 
         state = self.topics.get(thread_id)
@@ -844,6 +858,8 @@ class BridgeCommandsMixin:
             )
             msg = f"Cleared {cleared} queued item(s)." if cleared else "Nothing is running in this topic."
             await self._send_plain(thread_id, msg)
+            if cleared:
+                self._maybe_schedule_idle_restart()
 
     def _format_update_check_summary(self) -> str:
         interval = getattr(self.config, "agy_update_check_interval", 0.0)
@@ -944,6 +960,7 @@ class BridgeCommandsMixin:
             agy_cli_version=agy_cli_version,
             acp_status=acp_status,
             update_check_summary=self._format_update_check_summary(),
+            pending_restart_summary=self._format_pending_restart_summary(),
             quota_hold_summary=quota_hold_summary,
             busy_seconds=busy_seconds,
             queue_depth=queue_depth,
@@ -1617,9 +1634,22 @@ class BridgeCommandsMixin:
         thread_id: int,
         kind: str,
         *,
+        notify_thread_ids: Sequence[int] | None = None,
         extra: dict[str, Any] | None = None,
     ) -> None:
-        payload: dict[str, Any] = {"thread_id": thread_id, "kind": kind}
+        if notify_thread_ids is None:
+            tids = [self.workspaces.normalize_thread_id(thread_id)]
+        else:
+            tids = []
+            for raw_tid in notify_thread_ids:
+                norm = self.workspaces.normalize_thread_id(raw_tid)
+                if norm not in tids:
+                    tids.append(norm)
+        payload: dict[str, Any] = {
+            "thread_id": (tids[0] if tids else None),
+            "thread_ids": tids,
+            "kind": kind,
+        }
         if extra:
             payload.update(extra)
         self.store.set_meta("pending_startup_notice", json.dumps(payload))
@@ -1635,17 +1665,12 @@ class BridgeCommandsMixin:
             except Exception as exc:
                 LOGGER.warning("Failed to ack Telegram offset before %s: %s", kind, exc)
 
-    async def _cmd_restart(self, thread_id: int) -> None:
-        await self._send_html(
-            thread_id,
-            "🔄 Checking for <code>agy</code> updates and restarting <code>agy-bridge.service</code>...",
-        )
-        update_extra: dict[str, Any] = {}
+    async def _run_restart_update_check(self, *, reason: str) -> dict[str, Any]:
         try:
             upd = await self.runner.update_agy(
-                timeout=45.0, reason="cmd_restart", recycle_acp=False
+                timeout=45.0, reason=reason, recycle_acp=False
             )
-            update_extra = {
+            return {
                 "agy_updated": upd.updated,
                 "agy_before": upd.before_version,
                 "agy_after": upd.after_version,
@@ -1653,14 +1678,28 @@ class BridgeCommandsMixin:
             }
         except Exception as exc:
             err_txt = format_exception_text(exc)
-            LOGGER.warning("agy update check during /restart failed: %s", err_txt)
-            update_extra = {
+            LOGGER.warning("agy update check during %s failed: %s", reason, err_txt)
+            return {
                 "agy_updated": False,
                 "agy_before": None,
                 "agy_after": None,
                 "agy_update_error": err_txt,
             }
-        await self._commit_offset_and_notice(thread_id, "restart", extra=update_extra)
+
+    async def _execute_systemctl_restart(
+        self,
+        *,
+        log_tid: int | None,
+        notify_thread_ids: Sequence[int],
+        update_extra: dict[str, Any],
+        event_name: str,
+    ) -> None:
+        await self._commit_offset_and_notice(
+            log_tid if log_tid is not None else GENERAL_THREAD_ID,
+            "restart",
+            notify_thread_ids=notify_thread_ids,
+            extra=update_extra,
+        )
         proc = await asyncio.create_subprocess_exec(
             self.config.systemctl_bin,
             "--user",
@@ -1671,22 +1710,126 @@ class BridgeCommandsMixin:
             stderr=asyncio.subprocess.PIPE,
         )
         _, stderr_b = await proc.communicate()
-        err = stderr_b.decode("utf-8", errors="replace").strip() if proc.returncode != 0 else None
+        err = (
+            stderr_b.decode("utf-8", errors="replace").strip()
+            if proc.returncode != 0
+            else None
+        )
         self._log_action(
-            "cmd_restart",
-            tid=thread_id,
+            event_name,
+            tid=log_tid,
+            notify_thread_ids=list(notify_thread_ids),
             returncode=proc.returncode,
             ok=(proc.returncode == 0),
             error=err,
             **update_extra,
             level=(logging.INFO if proc.returncode == 0 else logging.WARNING),
         )
-        if proc.returncode != 0:
+        if proc.returncode != 0 and log_tid is not None:
             await self._send_plain(
-                thread_id,
+                log_tid,
                 f"⚠️ systemctl restart returned {proc.returncode}: {err or 'exiting process'}",
             )
         self._stop_event.set()
+
+    async def _execute_idle_restart(self) -> None:
+        async with self._restart_lock:
+            if (
+                not self._idle_restart_pending
+                or self._stop_event.is_set()
+                or not self._is_idle_for_restart()
+            ):
+                return
+            if self._idle_restart_check_update and self._idle_restart_update_extra is None:
+                self._idle_restart_update_extra = await self._run_restart_update_check(
+                    reason="idle_restart"
+                )
+            blockers = self._idle_restart_blockers()
+            if not self._idle_restart_pending or self._stop_event.is_set():
+                return
+            if not self._is_idle_for_restart(blockers):
+                self._log_action(
+                    "idle_restart_deferred",
+                    after_update_check=True,
+                    **blockers,
+                )
+                return
+            notify_tids = list(self._idle_restart_notify_tids)
+            update_extra = dict(self._idle_restart_update_extra or {})
+            self._idle_restart_pending = False
+            self._idle_restart_notify_tids.clear()
+            self._idle_restart_update_extra = None
+            self._restarting = True
+            try:
+                await self._execute_systemctl_restart(
+                    log_tid=(notify_tids[0] if notify_tids else None),
+                    notify_thread_ids=notify_tids,
+                    update_extra=update_extra,
+                    event_name="idle_restart_executed",
+                )
+            finally:
+                self._restarting = False
+
+    async def _cmd_restart_idle(self, thread_id: int) -> None:
+        res = await self._manage_idle_restart(
+            mode="schedule",
+            notify_thread_ids=[thread_id],
+            check_update=True,
+        )
+        blockers = res["blockers"]
+        if self._is_idle_for_restart(blockers):
+            msg = "🔄 Bridge is quiet — restarting shortly. You'll get a confirmation here once it's back."
+        elif res["already_pending"]:
+            wait_str = self._format_idle_blockers(blockers)
+            msg = (
+                f"⏳ Restart-when-quiet is already pending (waiting on {html.escape(wait_str)}) — "
+                "this topic will also be notified once restarted. "
+                "Send <code>/restart cancel</code> to cancel or <code>/restart</code> to restart now."
+            )
+        else:
+            wait_str = self._format_idle_blockers(blockers)
+            msg = (
+                f"⏳ Restart scheduled when quiet (currently waiting on {html.escape(wait_str)}). "
+                "New turns will continue to be accepted and delay the restart; "
+                "you'll get a confirmation here once it restarts. "
+                "Send <code>/restart cancel</code> to cancel or <code>/restart</code> to restart now."
+            )
+        await self._send_html(thread_id, msg)
+
+    async def _cmd_restart_cancel(self, thread_id: int) -> None:
+        res = await self._manage_idle_restart(mode="cancel")
+        if res["cancelled"]:
+            await self._send_plain(thread_id, "✅ Cancelled pending restart-when-quiet.")
+        else:
+            await self._send_plain(thread_id, "No restart-when-quiet is currently scheduled.")
+
+    async def _cmd_restart(self, thread_id: int) -> None:
+        self._cancel_idle_restart_timer()
+        norm_tid = self.workspaces.normalize_thread_id(thread_id)
+        notify_tids = [norm_tid]
+        for extra_tid in self._idle_restart_notify_tids:
+            if extra_tid not in notify_tids:
+                notify_tids.append(extra_tid)
+        self._idle_restart_pending = False
+        self._idle_restart_notify_tids.clear()
+        self._idle_restart_update_extra = None
+
+        async with self._restart_lock:
+            self._restarting = True
+            try:
+                await self._send_html(
+                    thread_id,
+                    "🔄 Checking for <code>agy</code> updates and restarting <code>agy-bridge.service</code>...",
+                )
+                update_extra = await self._run_restart_update_check(reason="cmd_restart")
+                await self._execute_systemctl_restart(
+                    log_tid=thread_id,
+                    notify_thread_ids=notify_tids,
+                    update_extra=update_extra,
+                    event_name="cmd_restart",
+                )
+            finally:
+                self._restarting = False
 
     async def _cmd_reboot(self, thread_id: int) -> None:
         await self._commit_offset_and_notice(thread_id, "reboot")

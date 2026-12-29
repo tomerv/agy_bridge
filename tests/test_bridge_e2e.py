@@ -1207,6 +1207,104 @@ class BridgeEndToEndTest(unittest.IsolatedAsyncioTestCase):
             except asyncio.CancelledError:
                 pass
 
+    async def test_idle_restart_via_cli_and_command_ignores_quota_hold_and_notifies_triggers(self) -> None:
+        bridge1 = AgyBridge(self._make_config())
+        bridge1._idle_restart_grace_seconds = 0.15
+        # Seed a quota-held topic with queued messages — must NOT block idle restart.
+        bridge1._ensure_topic_provisioned(99, label="QuotaHeld")
+        bridge1.store.upsert_quota_hold(
+            99,
+            kind="prompt",
+            prompt="held prompt",
+            steered=False,
+            had_work=False,
+            outbox_snap=None,
+            quota_group="Gemini Models",
+            reset_at=time.time() + 3600.0,
+            auto_resume=True,
+            retry_count=0,
+            notice_msg_id=None,
+            reason_text="Quota reached",
+        )
+        bridge1.store.set_topic_queue(99, [{"kind": "prompt", "text": "waiting on quota"}])
+
+        task1 = asyncio.create_task(bridge1.start())
+        try:
+            await self._wait_until(lambda: self.sock_path.exists())
+
+            # Start an active turn on topic 42.
+            self.tg_mock.push_update(self._msg("SLEEP_SIGINT", thread_id=42))
+            await self._wait_until(lambda: 42 in bridge1.topics and bridge1.topics[42].active_run is not None)
+
+            # Request restart-when-idle from CLI (-t 42) and Telegram (/restart idle on 77).
+            _, cli_res, _ = await self._run_cli_json("restart", "--when-idle", "-t", "42", "--skip-update")
+            assert cli_res is not None
+            self.assertTrue(cli_res["ok"])
+            self.assertTrue(cli_res["pending"])
+            self.assertEqual(cli_res["notify_thread_ids"], [42])
+            self.assertEqual(cli_res["blockers"]["queued_items"], 0)
+            self.assertEqual(cli_res["blockers"]["active_turns"], 1)
+
+            self.tg_mock.push_update(self._msg("/restart idle", thread_id=77))
+            await self._wait_until(
+                lambda: any(
+                    c["payload"].get("message_thread_id") == 77
+                    and "already pending" in str(c["payload"].get("text", ""))
+                    for c in self.tg_mock.calls_for("sendMessage")
+                )
+            )
+            self.tg_mock.push_update(self._msg("/status", thread_id=77))
+            await self._wait_until(
+                lambda: any(
+                    c["payload"].get("message_thread_id") == 77
+                    and "pending when quiet" in str(c["payload"].get("text", ""))
+                    for c in self.tg_mock.calls_for("sendMessage")
+                )
+            )
+
+            # New turn on topic 77 is accepted while restart is pending, delaying restart.
+            self.assertFalse(task1.done())
+            self.tg_mock.push_update(self._msg("Quick follow-up", thread_id=77))
+            await self._wait_until(
+                lambda: any(
+                    c["payload"].get("message_thread_id") == 77
+                    and "Ack: Quick follow-up" in str(c["payload"].get("text", ""))
+                    for c in self.tg_mock.calls_for("sendMessage")
+                )
+            )
+            await asyncio.sleep(0.25)
+            self.assertFalse(task1.done())
+
+            # Stop topic 42 -> bridge becomes quiet (ignoring quota-held topic 99) and restarts.
+            self.tg_mock.push_update(self._msg("/stop", thread_id=42))
+            await asyncio.wait_for(task1, timeout=10.0)
+        finally:
+            await bridge1.stop()
+
+        self.tg_mock.clear_calls()
+        bridge2 = AgyBridge(self._make_config())
+        task2 = asyncio.create_task(bridge2.start())
+        try:
+            await self._wait_until(
+                lambda: all(
+                    any(
+                        c["payload"].get("message_thread_id") == tid
+                        and "Bridge restarted and reconnected." in str(c["payload"].get("text", ""))
+                        for c in self.tg_mock.calls_for("sendMessage")
+                    )
+                    for tid in (42, 77)
+                )
+            )
+            self.assertIsNotNone(bridge2.store.get_quota_hold(99))
+            self.assertEqual(len(bridge2.store.list_topic_queues().get(99, ())), 1)
+        finally:
+            await bridge2.stop()
+            task2.cancel()
+            try:
+                await task2
+            except asyncio.CancelledError:
+                pass
+
     async def test_mid_turn_send_immediately_and_emoji_reactions(self) -> None:
         bridge = AgyBridge(self._make_config(mid_turn_mode="send-immediately"))
         task = asyncio.create_task(bridge.start())
@@ -2631,7 +2729,7 @@ class BridgeEndToEndTest(unittest.IsolatedAsyncioTestCase):
                     "❓ Unknown command <code>/abcd</code>\n\n" in t
                     and "<code>MEMORY.md</code>" in t
                     and "List or re-send artifacts in this topic&#x27;s outbox" in t
-                    and "Update agy (if available) and restart the service" in t
+                    and "Restart the bridge now (/restart idle to wait until quiet, /restart cancel)" in t
                     and "Reboot the machine hosting the service" in t
                     and "agy-bridge.service" not in t
                     and "service/compact" not in t

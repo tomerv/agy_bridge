@@ -356,6 +356,7 @@ def format_status_html(
     agy_cli_version: str | None = None,
     acp_status: AcpStatusInfo | None = None,
     update_check_summary: str | None = None,
+    pending_restart_summary: str | None = None,
     quota_hold_summary: str | None = None,
     busy_seconds: int | None,
     queue_depth: int,
@@ -398,6 +399,7 @@ def format_status_html(
             agy_cli_version,
             acp_status,
             update_check_summary,
+            pending_restart_summary,
         )
     )
     if has_bridge_section:
@@ -424,6 +426,10 @@ def format_status_html(
             )
         if update_check_summary:
             lines.append(f"  • <b>Updates:</b> {html.escape(update_check_summary)}")
+        if pending_restart_summary:
+            lines.append(
+                f"  • <b>Restart:</b> ⏳ {html.escape(pending_restart_summary)}"
+            )
 
     lines.extend(
         [
