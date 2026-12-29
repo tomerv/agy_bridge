@@ -1454,7 +1454,7 @@ class AgyBridge(
                     else:
                         self.store.mark_active_turn_dispatched(tid)
 
-                async def _on_mid_turn_text(text: str) -> None:
+                async def _on_mid_turn_text(text: str, reason: str = "idle") -> None:
                     if state.pending_cancel or (
                         state.active_run is not None
                         and getattr(state.active_run, "cancelled", False)
@@ -1481,11 +1481,15 @@ class AgyBridge(
                         "mid_turn_send",
                         tid=tid,
                         msg_ids=sent_ids,
+                        reason=reason,
                         chars=len(text),
                         chunks=len(chunks),
                         preview=preview_text(text, 100),
                     )
-                    await updater.reset_below_mid_turn("⏳ Working...")
+                    placeholder = (
+                        None if reason in ("tool", "subagent") else "⏳ Working..."
+                    )
+                    await updater.reset_below_mid_turn(placeholder)
 
                 model_label = (model_spec or {}).get("preset") or (model_spec or {}).get("model")
                 self._log_action(

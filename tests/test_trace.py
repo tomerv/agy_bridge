@@ -247,7 +247,7 @@ class AcpClientTraceTest(unittest.IsolatedAsyncioTestCase):
             )
             mid_msgs: list[str] = []
 
-            async def on_mid(text: str) -> None:
+            async def on_mid(text: str, _reason: str = "") -> None:
                 mid_msgs.append(text)
 
             try:

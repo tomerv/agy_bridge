@@ -243,7 +243,7 @@ print(json.dumps({"event": "result", "result": {"status": "SUCCESS", "duration_s
                 model_spec={"model": "gemini-pro-orchestrator-neon", "orchestrator": {"planner": "P", "executor": "E"}},
                 on_conversation_id=lambda cid: _async_append(seen_cids, cid),
                 on_progress=lambda p: _async_append(progress, p),
-                on_mid_turn_text=lambda m: _async_append(mid_turn, m),
+                on_mid_turn_text=lambda m, _r="": _async_append(mid_turn, m),
             )
             self.assertEqual(res.conversation_id, "conv-abc")
             self.assertEqual(seen_cids, ["conv-abc"])

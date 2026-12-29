@@ -617,9 +617,11 @@ class AcpClientTest(unittest.IsolatedAsyncioTestCase):
         )
         try:
             mid_turn: list[str] = []
+            mid_turn_reasons: list[str] = []
 
-            async def _on_mid(text: str) -> None:
+            async def _on_mid(text: str, reason: str = "") -> None:
                 mid_turn.append(text)
+                mid_turn_reasons.append(reason)
 
             res = await client.run_turn(
                 "MIDTURN_WAIT",
@@ -632,6 +634,7 @@ class AcpClientTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(
                 mid_turn, ["Before tool update.", "Waiting on background task..."]
             )
+            self.assertEqual(mid_turn_reasons, ["tool", "idle"])
             self.assertEqual(res.delivered_mid_turn_count, 2)
             self.assertEqual(res.final_text, "Final summary.")
 
@@ -652,7 +655,7 @@ class AcpClientTest(unittest.IsolatedAsyncioTestCase):
 
             mid_turn_q: list[str] = []
 
-            async def _on_mid_q(text: str) -> None:
+            async def _on_mid_q(text: str, _reason: str = "") -> None:
                 mid_turn_q.append(text)
 
             res_q = await client.run_turn(

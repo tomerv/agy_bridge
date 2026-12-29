@@ -39,6 +39,7 @@ class _TurnStatusUpdater:
         self._tid = state.thread_id
         self._chat_id = bridge.config.allowed_chat_id
         self.status_msg_id: int | None = None
+        self._has_sent_status = False
         self._last_edit_at = 0.0
         self._last_status_text: str | None = None
         self._desired: str | None = None
@@ -199,6 +200,7 @@ class _TurnStatusUpdater:
                 return
             rendered = self._render_html(display)
             if self.status_msg_id is None:
+                is_replacement = self._has_sent_status
                 try:
                     sent = await send_message_safe(
                         self._bridge.app.bot,
@@ -206,6 +208,7 @@ class _TurnStatusUpdater:
                         self._tid,
                         rendered,
                         parse_mode="HTML",
+                        disable_notification=is_replacement,
                         retry_on_flood=False,
                     )
                 except Exception as exc:
@@ -213,6 +216,7 @@ class _TurnStatusUpdater:
                     return
                 if sent is not None:
                     self.status_msg_id = sent.message_id
+                    self._has_sent_status = True
                     self._bridge.store.note_message_id(self._tid, self.status_msg_id)
                     self._bridge.store.set_active_turn_status_msg_id(
                         self._tid, self.status_msg_id
@@ -222,7 +226,7 @@ class _TurnStatusUpdater:
                     self._trace_event(
                         "status_sent",
                         msg_id=self.status_msg_id,
-                        reason="initial",
+                        reason=("post_mid_turn" if is_replacement else "initial"),
                         chars=len(rendered),
                         preview=preview_text(display, 100),
                     )
@@ -380,7 +384,9 @@ class _TurnStatusUpdater:
             except asyncio.CancelledError:
                 pass
 
-    async def reset_below_mid_turn(self, status_text: str = "⏳ Working...") -> None:
+    async def reset_below_mid_turn(
+        self, status_text: str | None = "⏳ Working..."
+    ) -> None:
         async with self._lock:
             self._desired = None
             self._urgent.clear()
@@ -388,10 +394,16 @@ class _TurnStatusUpdater:
             self._cancel_typing_task()
             old_id = self.status_msg_id
             self.status_msg_id = None
+            self._last_status_text = None
+            self._has_sent_status = True
             if old_id is not None:
                 await self._bridge._retire_old_status_message(old_id)
             self._bridge.store.set_active_turn_status_msg_id(self._tid, None)
-            if not self._state.turn_busy or remaining_retry_wait(self._chat_id) > 0:
+            if (
+                not status_text
+                or not self._state.turn_busy
+                or remaining_retry_wait(self._chat_id) > 0
+            ):
                 self._trace_event(
                     "status_reset_below_mid_turn",
                     old_msg_id=old_id,

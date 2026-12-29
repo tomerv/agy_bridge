@@ -25,7 +25,7 @@ from _test_logging import configure_test_logging  # noqa: E402
 configure_test_logging()
 
 from agy_bridge.agy.acp import AcpError  # noqa: E402
-from agy_bridge.agy.runner import AgyUpdateResult  # noqa: E402
+from agy_bridge.agy.runner import AgyTurnResult, AgyUpdateResult  # noqa: E402
 from agy_bridge.core.app import (  # noqa: E402
     MAX_AUTO_RESUME_ATTEMPTS,
     AgyBridge,
@@ -424,6 +424,125 @@ class DeliverFinalMessageTest(unittest.IsolatedAsyncioTestCase):
         finally:
             await updater3.stop()
             self.bridge.config.status_throttle = 0.05
+
+    async def test_mid_turn_tool_flush_skips_placeholder_and_silences_replacement(self) -> None:
+        trace_path = Path(self.tmp.name) / "mid_turn_reset_trace.jsonl"
+        cfg2 = BridgeConfig(
+            bot_token="12345:TEST",
+            allowed_user_id=111,
+            allowed_chat_id=-100999,
+            workspaces_dir=Path(self.tmp.name) / "ws_mt",
+            db_path=Path(self.tmp.name) / "bridge_mt.db",
+            sock_path=Path(self.tmp.name) / "bridge_mt.sock",
+            agy_bin="/bin/true",
+            agy_extra_args=[],
+            api_base="http://127.0.0.1:1",
+            poll_timeout=1,
+            media_group_delay=0.15,
+            status_throttle=1.0,
+            sudo_bin="/bin/true",
+            systemctl_bin="/bin/true",
+            mid_turn_mode="send-immediately",
+            low_quota_threshold_percent=20.0,
+            primary_group_name=DEFAULT_MODELS_CONFIG["primary_group_name"],
+            default_preset=DEFAULT_MODELS_CONFIG["default_preset"],
+            fallback_preset=DEFAULT_MODELS_CONFIG["fallback_preset"],
+            model_presets=dict(DEFAULT_MODELS_CONFIG["presets"]),
+            trace_log_path=trace_path,
+        )
+        bridge2 = AgyBridge(cfg2)
+        clear_retry_cooldown(-100999)
+        sent_calls: list[tuple[str, bool]] = []
+        next_id = iter(range(900, 920))
+
+        async def _fake_send(*args: object, **kwargs: object) -> SimpleNamespace:
+            sent_calls.append((str(args[3]), bool(kwargs.get("disable_notification", False))))
+            return SimpleNamespace(message_id=next(next_id))
+
+        delete_mock = mock.AsyncMock(return_value=True)
+        try:
+            state = TopicState(thread_id=55)
+            state.turn_busy = True
+            updater = _TurnStatusUpdater(bridge2, state)
+            try:
+                with (
+                    mock.patch("agy_bridge.telegram.status_card.send_message_safe", side_effect=_fake_send),
+                    mock.patch.object(type(bridge2.app.bot), "delete_message", new=delete_mock),
+                ):
+                    await updater.on_progress("🧠 Thinking...")
+                    await asyncio.sleep(0.02)
+                    self.assertEqual(updater.status_msg_id, 900)
+                    self.assertEqual(sent_calls[-1][1], False)
+
+                    # reset_below_mid_turn(None) deletes the old card without posting a placeholder.
+                    await updater.reset_below_mid_turn(None)
+                    self.assertIsNone(updater.status_msg_id)
+                    delete_mock.assert_awaited_once_with(chat_id=-100999, message_id=900)
+                    self.assertEqual(len(sent_calls), 1)
+
+                    # Next tool status sends immediately with disable_notification=True.
+                    t0 = time.monotonic()
+                    await updater.on_progress("⚙️ Benchmark...")
+                    await asyncio.sleep(0.02)
+                    self.assertLess(time.monotonic() - t0, 0.2)
+                    self.assertEqual(updater.status_msg_id, 901)
+                    self.assertEqual(len(sent_calls), 2)
+                    self.assertIn("Benchmark...", sent_calls[1][0])
+                    self.assertTrue(sent_calls[1][1])
+            finally:
+                await updater.stop()
+
+            records = [
+                json.loads(line)
+                for line in trace_path.read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            ]
+            sent_reasons = [r.get("reason") for r in records if r.get("event") == "status_sent"]
+            self.assertEqual(sent_reasons, ["initial", "post_mid_turn"])
+
+            # _execute_agy_turn skips placeholder for tool flushes and keeps it for idle flushes.
+            tid = 56
+            bridge2._ensure_topic_provisioned(tid)
+            bridge2.store.set_topic_model(tid, bridge2.config.preset_spec(bridge2.config.default_preset))
+            state2 = TopicState(thread_id=tid)
+            reset_mock = mock.AsyncMock()
+
+            async def _fake_run_turn(*, on_mid_turn_text: object = None, **kwargs: object) -> AgyTurnResult:
+                if callable(on_mid_turn_text):
+                    await on_mid_turn_text("Starting benchmark.", "tool")
+                    await on_mid_turn_text("Still waiting...", "idle")
+                return AgyTurnResult(
+                    conversation_id="conv-mt",
+                    final_text="Done.",
+                    status="SUCCESS",
+                    duration_seconds=0.1,
+                    total_tokens=10,
+                    error=None,
+                    cancelled=False,
+                    exit_code=0,
+                    delivered_mid_turn_count=2,
+                )
+
+            with (
+                mock.patch.object(bridge2.runner, "run_turn", new=_fake_run_turn),
+                mock.patch("agy_bridge.core.app.send_message_safe", side_effect=_fake_send),
+                mock.patch("agy_bridge.core.app._TurnStatusUpdater.reset_below_mid_turn", new=reset_mock),
+                mock.patch("agy_bridge.core.app._TurnStatusUpdater.on_progress", new=mock.AsyncMock()),
+            ):
+                await bridge2._execute_agy_turn(
+                    state2,
+                    "run bench",
+                    thinking_status="🧠 Thinking...",
+                    empty_success_msg="Done",
+                    dispatch_outbox=False,
+                )
+            self.assertEqual(
+                reset_mock.await_args_list,
+                [mock.call(None), mock.call("⏳ Working...")],
+            )
+        finally:
+            bridge2.store.close()
+            bridge2.trace.close()
 
     async def test_writing_response_triggers_typing_indicator_all_paths(self) -> None:
         trace_path = Path(self.tmp.name) / "typing_trace.jsonl"

@@ -614,7 +614,7 @@ class AcpClient:
         on_start: Callable[[AcpActiveRun], None] | None = None,
         on_conversation_id: Callable[[str], Awaitable[None]] | None = None,
         on_progress: Callable[[str], Awaitable[None]] | None = None,
-        on_mid_turn_text: Callable[[str], Awaitable[None]] | None = None,
+        on_mid_turn_text: Callable[[str, str], Awaitable[None]] | None = None,
         mid_turn_text_idle_seconds: float = DEFAULT_MID_TURN_IDLE_SECONDS,
         thinking_status: str = "🧠 Thinking...",
     ) -> AgyTurnResult:

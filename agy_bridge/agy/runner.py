@@ -42,7 +42,7 @@ class MidTurnFlusher:
         self,
         *,
         tracker: TurnProgressTracker,
-        on_mid_turn_text: Callable[[str], Awaitable[None]] | None,
+        on_mid_turn_text: Callable[[str, str], Awaitable[None]] | None,
         idle_seconds: float,
         is_cancelled: Callable[[], bool],
         trace_fn: Callable[..., None],
@@ -84,7 +84,7 @@ class MidTurnFlusher:
                     chars=len(msg),
                     preview=preview_text(msg, 100),
                 )
-                await self._on_mid_turn_text(msg)
+                await self._on_mid_turn_text(msg, reason)
 
     def schedule_idle(self) -> None:
         if (
@@ -1155,7 +1155,7 @@ class AgyRunner:
         on_start: Callable[[Any], None] | None = None,
         on_conversation_id: Callable[[str], Awaitable[None]] | None = None,
         on_progress: Callable[[str], Awaitable[None]] | None = None,
-        on_mid_turn_text: Callable[[str], Awaitable[None]] | None = None,
+        on_mid_turn_text: Callable[[str, str], Awaitable[None]] | None = None,
         mid_turn_text_idle_seconds: float = DEFAULT_MID_TURN_IDLE_SECONDS,
         thinking_status: str = "🧠 Thinking...",
     ) -> AgyTurnResult:
@@ -1202,7 +1202,7 @@ class AgyRunner:
         on_start: Callable[[Any], None] | None,
         on_conversation_id: Callable[[str], Awaitable[None]] | None,
         on_progress: Callable[[str], Awaitable[None]] | None,
-        on_mid_turn_text: Callable[[str], Awaitable[None]] | None,
+        on_mid_turn_text: Callable[[str, str], Awaitable[None]] | None,
         mid_turn_text_idle_seconds: float,
         thinking_status: str,
     ) -> AgyTurnResult:
