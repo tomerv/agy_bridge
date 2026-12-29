@@ -984,11 +984,36 @@ class BridgeEndToEndTest(unittest.IsolatedAsyncioTestCase):
             await self._wait_until(
                 lambda: any("🟡 Busy (" in str(c["payload"].get("text", "")) for c in self.tg_mock.calls_for("sendMessage"))
             )
+            _, active_res, _ = await self._run_cli_json("active-turns")
+            assert active_res is not None
+            self.assertTrue(active_res["ok"])
+            self.assertEqual(active_res["count"], 1)
+            self.assertEqual(active_res["active_turns"][0]["thread_id"], 42)
+            self.assertTrue(active_res["active_turns"][0]["busy"])
+            self.assertEqual(active_res["active_turns"][0]["queued_count"], 1)
+            self.assertIn("SLEEP_SIGINT", active_res["active_turns"][0]["prompt_preview"])
+
+            _, active_87, _ = await self._run_cli_json("active-turns", "-t", "87")
+            assert active_87 is not None
+            self.assertEqual(active_87["count"], 0)
+            self.assertEqual(active_87["active_turns"], [])
+
+            _, topics_active, _ = await self._run_cli_json("topics", "--active")
+            assert topics_active is not None
+            self.assertEqual(topics_active["count"], 1)
+            self.assertEqual(topics_active["active_count"], 1)
+            self.assertEqual([t["thread_id"] for t in topics_active["topics"]], [42])
+            self.assertTrue(topics_active["topics"][0]["active"])
+
             self.tg_mock.push_update(self._msg("/stop all", thread_id=42))
             await self._wait_until(
                 lambda: any("Stopped." in str(c["payload"].get("text", "")) for c in self.tg_mock.calls_for("sendMessage"))
             )
             self.assertEqual(bridge.topics[42].queue.qsize(), 0)
+            _, active_after, _ = await self._run_cli_json("active-turns")
+            assert active_after is not None
+            self.assertEqual(active_after["count"], 0)
+            self.assertEqual(active_after["active_turns"], [])
 
             self.tg_mock.clear_calls()
             proc = await asyncio.create_subprocess_exec(

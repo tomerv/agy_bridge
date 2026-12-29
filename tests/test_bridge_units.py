@@ -425,6 +425,77 @@ class DeliverFinalMessageTest(unittest.IsolatedAsyncioTestCase):
             await updater3.stop()
             self.bridge.config.status_throttle = 0.05
 
+    async def test_ipc_list_active_turns_and_topics_active_filter(self) -> None:
+        self.bridge._ensure_topic_provisioned(GENERAL_THREAD_ID, label="General")
+        self.bridge._ensure_topic_provisioned(42, label="Synth")
+        self.bridge.store.upsert_active_turn(
+            42,
+            kind="prompt",
+            prompt="Run long synth discovery smoke test",
+            steered=False,
+            dispatched=False,
+            status_msg_id=None,
+            outbox_snap=None,
+            resume_count=0,
+        )
+        self.bridge.store.mark_active_turn_dispatched(42)
+        self.bridge.store.set_active_turn_status_msg_id(42, 777)
+
+        state = TopicState(thread_id=42)
+        state.turn_busy = True
+        await state.queue.put(QueueItem(kind="prompt", thread_id=42, text="follow-up"))
+        self.bridge.topics[42] = state
+
+        async def _ipc_call(payload: dict[str, object]) -> dict[str, object]:
+            reader, writer = await asyncio.open_unix_connection(
+                str(self.bridge.config.sock_path)
+            )
+            writer.write((json.dumps(payload) + "\n").encode("utf-8"))
+            await writer.drain()
+            raw = await reader.readline()
+            writer.close()
+            await writer.wait_closed()
+            return json.loads(raw.decode("utf-8"))
+
+        await self.bridge.ipc.start()
+        try:
+            res_all = await _ipc_call({"action": "list_active_turns"})
+            self.assertTrue(res_all["ok"])
+            self.assertEqual(res_all["count"], 1)
+            item = res_all["active_turns"][0]
+            self.assertEqual(item["thread_id"], 42)
+            self.assertEqual(item["label"], "Synth")
+            self.assertEqual(item["kind"], "prompt")
+            self.assertTrue(item["dispatched"])
+            self.assertTrue(item["busy"])
+            self.assertEqual(item["status_msg_id"], 777)
+            self.assertEqual(item["queued_count"], 1)
+            self.assertGreaterEqual(item["elapsed_seconds"], 0.0)
+            self.assertTrue(bool(item["started_at_iso"]))
+            self.assertIn("synth discovery", item["prompt_preview"])
+
+            res_synth = await _ipc_call({"action": "list_active_turns", "topic": "Synth"})
+            self.assertEqual(res_synth["count"], 1)
+            res_gen = await _ipc_call({"action": "list_active_turns", "topic": "general"})
+            self.assertEqual(res_gen["count"], 0)
+            self.assertEqual(res_gen["active_turns"], [])
+
+            topics_all = await _ipc_call({"action": "list_topics"})
+            self.assertEqual(topics_all["active_count"], 1)
+            by_tid = {t["thread_id"]: t for t in topics_all["topics"]}
+            self.assertTrue(by_tid[42]["active"])
+            self.assertFalse(by_tid[GENERAL_THREAD_ID]["active"])
+
+            topics_active = await _ipc_call(
+                {"action": "list_topics", "active_only": True}
+            )
+            self.assertEqual(topics_active["count"], 1)
+            self.assertEqual(topics_active["active_count"], 1)
+            self.assertEqual([t["thread_id"] for t in topics_active["topics"]], [42])
+        finally:
+            await self.bridge.ipc.stop()
+            self.bridge.topics.pop(42, None)
+
     async def test_mid_turn_tool_flush_skips_placeholder_and_silences_replacement(self) -> None:
         trace_path = Path(self.tmp.name) / "mid_turn_reset_trace.jsonl"
         cfg2 = BridgeConfig(

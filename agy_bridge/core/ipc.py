@@ -17,7 +17,11 @@ from telegram.error import BadRequest
 
 from agy_bridge.core.store import SENDER_BOT_IPC, SessionStore
 from agy_bridge.core.trace import TraceLogger, format_trace_fields, preview_text
-from agy_bridge.core.workspace import GENERAL_THREAD_ID, WorkspaceManager
+from agy_bridge.core.workspace import (
+    GENERAL_THREAD_ID,
+    WorkspaceManager,
+    resolve_topic_label,
+)
 from agy_bridge.telegram.helpers import (
     copy_messages_safe,
     create_forum_topic_safe,
@@ -78,6 +82,7 @@ class BridgeIpcServer:
         record_sent_message_id_fn: Callable[[int, int], None] | None = None,
         simulate_quota_hold_fn: Callable[..., Awaitable[dict[str, Any]]] | None = None,
         message_exists_fn: Callable[[int], Awaitable[bool]] | None = None,
+        get_topic_runtime_fn: Callable[[int], dict[str, Any]] | None = None,
         trace: TraceLogger | None = None,
     ) -> None:
         self.sock_path = sock_path
@@ -90,6 +95,7 @@ class BridgeIpcServer:
         self._record_sent_message_id = record_sent_message_id_fn
         self._simulate_quota_hold = simulate_quota_hold_fn
         self._message_exists_fn = message_exists_fn
+        self._get_topic_runtime = get_topic_runtime_fn
         self._trace = trace
         self._server: asyncio.AbstractServer | None = None
 
@@ -189,6 +195,56 @@ class BridgeIpcServer:
 
         return GENERAL_THREAD_ID
 
+    def _build_active_turns(
+        self, thread_id: int | None = None
+    ) -> list[dict[str, Any]]:
+        rows = self.store.list_active_turns()
+        if thread_id is not None:
+            rows = [r for r in rows if r["thread_id"] == thread_id]
+        topics_by_id = {t["thread_id"]: t for t in self.store.list_topics()}
+        persisted_queues = self.store.list_topic_queues()
+        now = time.time()
+        items: list[dict[str, Any]] = []
+        for row in rows:
+            tid = row["thread_id"]
+            topic_row = topics_by_id.get(tid)
+            label = resolve_topic_label(
+                tid, topic_row["label"] if topic_row else None
+            )
+            rt = (
+                self._get_topic_runtime(tid)
+                if self._get_topic_runtime is not None
+                else None
+            )
+            busy = bool(rt["busy"]) if rt is not None else True
+            queued_count = (
+                int(rt["queued_count"])
+                if rt is not None
+                else len(persisted_queues.get(tid, ()))
+            )
+            started_at = float(row["started_at"])
+            updated_at = float(row["updated_at"])
+            items.append(
+                {
+                    "thread_id": tid,
+                    "label": label,
+                    "kind": row["kind"],
+                    "steered": row["steered"],
+                    "dispatched": row["dispatched"],
+                    "busy": busy,
+                    "status_msg_id": row["status_msg_id"],
+                    "resume_count": row["resume_count"],
+                    "queued_count": queued_count,
+                    "started_at": started_at,
+                    "started_at_iso": _iso_utc(started_at),
+                    "updated_at": updated_at,
+                    "updated_at_iso": _iso_utc(updated_at),
+                    "elapsed_seconds": max(0.0, round(now - started_at, 1)),
+                    "prompt_preview": preview_text(row.get("prompt") or "", 120),
+                }
+            )
+        return items
+
     async def _handle_client(
         self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
     ) -> None:
@@ -234,17 +290,46 @@ class BridgeIpcServer:
                     "name": topic_name,
                 }
             elif action == "list_topics":
+                active_only = bool(req.get("active_only", False))
+                active_ids = {r["thread_id"] for r in self.store.list_active_turns()}
                 topics = []
                 for topic in self.store.list_topics_with_stats():
                     item = dict(topic)
+                    item["active"] = item["thread_id"] in active_ids
+                    if active_only and not item["active"]:
+                        continue
                     item["created_at_iso"] = _iso_utc(item.get("created_at"))
                     item["updated_at_iso"] = _iso_utc(item.get("updated_at"))
                     topics.append(item)
-                summary = {"count": len(topics)}
+                active_count = sum(1 for t in topics if t["active"])
+                summary = {
+                    "count": len(topics),
+                    "active_count": active_count,
+                    "active_only": active_only,
+                }
                 resp = {
                     "ok": True,
                     "count": len(topics),
+                    "active_count": active_count,
                     "topics": topics,
+                }
+            elif action == "list_active_turns":
+                if req.get("topic") not in (None, ""):
+                    thread_id: int | None = self.resolve_thread_id(
+                        req.get("topic"), None
+                    )
+                else:
+                    thread_id = None
+                log_tid = thread_id
+                active_turns = self._build_active_turns(thread_id=thread_id)
+                summary = {
+                    "count": len(active_turns),
+                    "filtered": thread_id is not None,
+                }
+                resp = {
+                    "ok": True,
+                    "count": len(active_turns),
+                    "active_turns": active_turns,
                 }
             elif action == "list_messages":
                 all_topics = bool(req.get("all_topics", False))

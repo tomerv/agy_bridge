@@ -154,6 +154,7 @@ class AgyBridge(
             record_sent_message_id_fn=self._record_turn_ipc_message_id,
             simulate_quota_hold_fn=self._simulate_quota_hold,
             message_exists_fn=self._message_exists_in_telegram,
+            get_topic_runtime_fn=self._get_topic_runtime,
             trace=self.trace,
         )
         self._register_handlers()
@@ -305,6 +306,16 @@ class AgyBridge(
             self._ensure_topic_provisioned(
                 tid, label=clean, overwrite_label=authoritative
             )
+
+    def _get_topic_runtime(self, thread_id: int) -> dict[str, Any]:
+        state = self.topics.get(int(thread_id))
+        if state is None:
+            return {"busy": False, "queued_count": 0}
+        return {
+            "busy": bool(state.turn_busy),
+            "queued_count": state.queue.qsize(),
+            "active_kind": state.active_kind,
+        }
 
     def _record_sent_artifact(
         self, thread_id: int, file_path: Path, mtime_ns: int
