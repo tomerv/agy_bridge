@@ -766,15 +766,17 @@ class AcpClient:
                 sid_fn=lambda: session_id,
             )
             last_turn_usage: dict[str, Any] | None = None
+            step_usage_seen = False
 
             async def _handle_update(u: dict[str, Any]) -> None:
-                nonlocal last_turn_usage
+                nonlocal last_turn_usage, step_usage_seen
                 kind = str(u.get("sessionUpdate") or "")
                 progress_msg: str | None = None
                 if kind == "agent_thought_chunk":
                     content = u.get("content") or {}
                     delta = content.get("text") if isinstance(content, dict) else None
                     if isinstance(delta, str) and delta:
+                        step_usage_seen = False
                         flusher.cancel_idle()
                         await flusher.flush("thought")
                         progress_msg = tracker.on_thought_chunk(delta)
@@ -795,6 +797,7 @@ class AcpClient:
                             tool_names[tc_id] = tname
                     else:
                         tname = tool_names.get(tc_id, "")
+                    step_usage_seen = False
                     flusher.cancel_idle()
                     if tname != "ask_question":
                         await flusher.flush("tool")
@@ -826,6 +829,10 @@ class AcpClient:
                     content = u.get("content") or {}
                     delta = content.get("text") if isinstance(content, dict) else None
                     if isinstance(delta, str) and delta:
+                        if step_usage_seen:
+                            step_usage_seen = False
+                            flusher.cancel_idle()
+                            await flusher.flush("step_boundary")
                         progress_msg = tracker.on_text_delta(delta)
                         self._trace_event(
                             "stream_update",
@@ -836,7 +843,6 @@ class AcpClient:
                             chunk_idx=tracker.response_chunk_count,
                             preview=preview_text(delta, 100),
                         )
-                        flusher.schedule_idle()
                 else:
                     extra: dict[str, Any] = {}
                     if kind == "usage_update":
@@ -854,6 +860,9 @@ class AcpClient:
                         update_kind=kind,
                         **extra,
                     )
+                    if kind == "usage_update" and tracker.has_pending_text():
+                        step_usage_seen = True
+                        flusher.schedule_idle()
 
                 if progress_msg and on_progress is not None:
                     await on_progress(progress_msg)

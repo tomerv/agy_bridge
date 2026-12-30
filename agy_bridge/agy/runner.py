@@ -653,6 +653,12 @@ class TurnProgressTracker:
     ask_question_active: bool = False
     delivered_mid_turn_count: int = 0
 
+    def has_pending_text(self) -> bool:
+        return (
+            not self.ask_question_active
+            and bool("".join(self.segment_text_parts).strip())
+        )
+
     def pop_mid_turn_text(self) -> str | None:
         self.thought_emitted = False
         if self.ask_question_active or not self.segment_text_parts:
@@ -1365,7 +1371,6 @@ class AgyRunner:
                         if isinstance(delta, str) and delta:
                             log_chars = len(delta)
                             progress_msg = tracker.on_text_delta(delta)
-                            flusher.schedule_idle()
                         elif step_state == "DONE":
                             flusher.cancel_idle()
                             await flusher.flush("step_done")

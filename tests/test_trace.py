@@ -59,11 +59,11 @@ def handle_prompt(req_id, params):
         "sessionId": sid,
         "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Working on answer"}}
     }})
-    time.sleep(0.15)
     send({"jsonrpc": "2.0", "method": "session/update", "params": {
         "sessionId": sid,
         "update": {"sessionUpdate": "usage_update", "used": 100, "size": 1000}
     }})
+    time.sleep(0.15)
     send({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "end_turn", "usage": {"totalTokens": 12}}})
 
 for raw in sys.stdin:

@@ -1720,7 +1720,9 @@ class AgyBridge(
                         preview=preview_text(text, 100),
                     )
                     placeholder = (
-                        None if reason in ("tool", "subagent") else "⏳ Working..."
+                        None
+                        if reason in ("tool", "subagent", "step_boundary")
+                        else "⏳ Working..."
                     )
                     await updater.reset_below_mid_turn(placeholder)
 

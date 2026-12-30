@@ -191,12 +191,53 @@ def handle_prompt(req_id, params):
             "sessionId": sid,
             "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Waiting on background task..."}}
         }})
+        send({"jsonrpc": "2.0", "method": "session/update", "params": {
+            "sessionId": sid,
+            "update": {"sessionUpdate": "usage_update", "used": 100, "size": 1000}
+        }})
         time.sleep(0.3)
         send({"jsonrpc": "2.0", "method": "session/update", "params": {
             "sessionId": sid,
             "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Final summary."}}
         }})
         send({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "end_turn", "usage": {"totalTokens": 66}}})
+        return
+
+    if prompt == "STREAM_STALL":
+        send({"jsonrpc": "2.0", "method": "session/update", "params": {
+            "sessionId": sid,
+            "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "**לא מותקנים ג"}}
+        }})
+        time.sleep(0.25)
+        send({"jsonrpc": "2.0", "method": "session/update", "params": {
+            "sessionId": sid,
+            "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "לובלית**"}}
+        }})
+        send({"jsonrpc": "2.0", "method": "session/update", "params": {
+            "sessionId": sid,
+            "update": {"sessionUpdate": "usage_update", "used": 120, "size": 1000}
+        }})
+        send({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "end_turn", "usage": {"totalTokens": 44}}})
+        return
+
+    if prompt == "STEP_BOUNDARY":
+        send({"jsonrpc": "2.0", "method": "session/update", "params": {
+            "sessionId": sid,
+            "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Step 1 complete."}}
+        }})
+        send({"jsonrpc": "2.0", "method": "session/update", "params": {
+            "sessionId": sid,
+            "update": {"sessionUpdate": "usage_update", "used": 110, "size": 1000}
+        }})
+        send({"jsonrpc": "2.0", "method": "session/update", "params": {
+            "sessionId": sid,
+            "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Step 2 final."}}
+        }})
+        send({"jsonrpc": "2.0", "method": "session/update", "params": {
+            "sessionId": sid,
+            "update": {"sessionUpdate": "usage_update", "used": 130, "size": 1000}
+        }})
+        send({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "end_turn", "usage": {"totalTokens": 55}}})
         return
 
     send({"jsonrpc": "2.0", "method": "session/update", "params": {
@@ -643,9 +684,9 @@ class AcpClientTest(unittest.IsolatedAsyncioTestCase):
                 for line in trace_path.read_text(encoding="utf-8").splitlines()
                 if line.strip()
             ]
-            # Every chunk #1 arms timer (including Final summary), while tool flush disarms segment 1 before idle fires.
+            # Only the step that emitted usage_update while text was pending arms the idle timer.
             self.assertEqual(
-                sum(1 for e in evs if e.get("event") == "mid_turn_idle_armed"), 3
+                sum(1 for e in evs if e.get("event") == "mid_turn_idle_armed"), 1
             )
             self.assertEqual(
                 sum(1 for e in evs if e.get("event") == "mid_turn_idle_fired"), 1
@@ -671,6 +712,48 @@ class AcpClientTest(unittest.IsolatedAsyncioTestCase):
         finally:
             await client.stop()
             trace.close()
+
+    async def test_acp_streaming_stall_does_not_split_and_step_boundary_flushes(self) -> None:
+        client = AcpClient(agy_bin=str(self.fake_bin), sock_path=self.sock_path)
+        try:
+            stall_mid: list[str] = []
+
+            async def _on_stall(text: str, _reason: str = "") -> None:
+                stall_mid.append(text)
+
+            res_stall = await client.run_turn(
+                "STREAM_STALL",
+                self.ws1,
+                1,
+                on_mid_turn_text=_on_stall,
+                mid_turn_text_idle_seconds=0.1,
+            )
+            self.assertEqual(res_stall.status, "SUCCESS")
+            self.assertEqual(stall_mid, [])
+            self.assertEqual(res_stall.delivered_mid_turn_count, 0)
+            self.assertEqual(res_stall.final_text, "**לא מותקנים גלובלית**")
+
+            step_mid: list[str] = []
+            step_reasons: list[str] = []
+
+            async def _on_step(text: str, reason: str = "") -> None:
+                step_mid.append(text)
+                step_reasons.append(reason)
+
+            res_step = await client.run_turn(
+                "STEP_BOUNDARY",
+                self.ws1,
+                1,
+                on_mid_turn_text=_on_step,
+                mid_turn_text_idle_seconds=0.5,
+            )
+            self.assertEqual(res_step.status, "SUCCESS")
+            self.assertEqual(step_mid, ["Step 1 complete."])
+            self.assertEqual(step_reasons, ["step_boundary"])
+            self.assertEqual(res_step.delivered_mid_turn_count, 1)
+            self.assertEqual(res_step.final_text, "Step 2 final.")
+        finally:
+            await client.stop()
 
     async def test_acp_request_timeout_raises_descriptive_error(self) -> None:
         client = AcpClient(agy_bin=str(self.fake_bin), sock_path=self.sock_path)
