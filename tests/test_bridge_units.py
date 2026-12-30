@@ -428,7 +428,6 @@ class DeliverFinalMessageTest(unittest.IsolatedAsyncioTestCase):
     async def test_idle_restart_delays_for_active_and_regular_queue_ignores_quota_hold_and_notifies_all_topics(self) -> None:
         from agy_bridge.core.topic_state import _PendingBatch
 
-        self.bridge._idle_restart_grace_seconds = 0.03
         self.bridge._ensure_topic_provisioned(GENERAL_THREAD_ID, label="General")
         self.bridge._ensure_topic_provisioned(42, label="Alpha")
         self.bridge._ensure_topic_provisioned(77, label="Beta")
@@ -461,10 +460,18 @@ class DeliverFinalMessageTest(unittest.IsolatedAsyncioTestCase):
         fake_proc = mock.MagicMock()
         fake_proc.returncode = 0
         fake_proc.communicate = mock.AsyncMock(return_value=(b"", b""))
+        call_order: list[str] = []
+
+        async def _record_send_html(*args: object, **kwargs: object) -> None:
+            call_order.append("send_html")
+
+        async def _record_subproc(*args: object, **kwargs: object) -> mock.MagicMock:
+            call_order.append("systemctl")
+            return fake_proc
 
         try:
             with (
-                mock.patch.object(self.bridge, "_send_html", new=mock.AsyncMock()),
+                mock.patch.object(self.bridge, "_send_html", side_effect=_record_send_html),
                 mock.patch.object(self.bridge, "_send_plain", new=mock.AsyncMock()) as send_plain,
                 mock.patch.object(
                     self.bridge.runner,
@@ -477,7 +484,7 @@ class DeliverFinalMessageTest(unittest.IsolatedAsyncioTestCase):
                 ),
                 mock.patch(
                     "agy_bridge.telegram.commands.asyncio.create_subprocess_exec",
-                    new=mock.AsyncMock(return_value=fake_proc),
+                    side_effect=_record_subproc,
                 ) as sub_mock,
             ):
                 # Trigger from two topics: /restart idle on 42 and IPC restart on 77.
@@ -489,14 +496,19 @@ class DeliverFinalMessageTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(ipc_res["notify_thread_ids"], [42, 77])
                 self.assertEqual(
                     ipc_res["blockers"],
-                    {"active_turns": 1, "queued_items": 1, "pending_batches": 1},
+                    {
+                        "active_turns": 1,
+                        "queued_items": 1,
+                        "pending_batches": 1,
+                        "in_flight_ops": 0,
+                    },
                 )
                 summary = self.bridge._format_pending_restart_summary()
                 assert summary is not None
                 self.assertIn("pending when quiet", summary)
                 self.assertIn("Alpha, Beta", summary)
 
-                await asyncio.sleep(0.06)
+                await asyncio.sleep(0.03)
                 sub_mock.assert_not_awaited()
 
                 # Cancel clears pending restart cleanly.
@@ -512,6 +524,20 @@ class DeliverFinalMessageTest(unittest.IsolatedAsyncioTestCase):
                 await state42.queue.get()
                 state42.turn_busy = False
 
+                # Simulate worker_active (e.g. /new after queue pop) -> blocks restart!
+                state42.worker_active = True
+                self.bridge._maybe_schedule_idle_restart()
+                await asyncio.sleep(0.02)
+                sub_mock.assert_not_awaited()
+                state42.worker_active = False
+
+                # Simulate in-flight upload/download/IPC op -> blocks restart until exited!
+                with self.bridge._track_in_flight():
+                    self.assertEqual(self.bridge._idle_restart_blockers()["in_flight_ops"], 1)
+                    self.bridge._maybe_schedule_idle_restart()
+                    await asyncio.sleep(0.02)
+                    sub_mock.assert_not_awaited()
+
                 # Simulate new turn arriving during update_agy check -> defers restart!
                 orig_update = self.bridge.runner.update_agy
                 update_entered = asyncio.Event()
@@ -523,18 +549,20 @@ class DeliverFinalMessageTest(unittest.IsolatedAsyncioTestCase):
                     return await orig_update(**kwargs)
 
                 with mock.patch.object(self.bridge.runner, "update_agy", side_effect=_slow_update):
+                    # First reset task created when _track_in_flight exited.
+                    self.bridge._cancel_idle_restart_task()
                     self.bridge._maybe_schedule_idle_restart()
                     await asyncio.wait_for(update_entered.wait(), timeout=1.0)
                     state42.turn_busy = True
                     allow_update_finish.set()
-                    await asyncio.sleep(0.06)
+                    await asyncio.sleep(0.03)
                     self.assertTrue(self.bridge._idle_restart_pending)
                     sub_mock.assert_not_awaited()
 
-                    # Once that new turn completes, idle restart fires and notifies both 42 and 77.
+                    # Once that new turn completes, idle restart fires immediately (0s delay).
                     state42.turn_busy = False
                     self.bridge._maybe_schedule_idle_restart()
-                    await asyncio.sleep(0.08)
+                    await asyncio.sleep(0.03)
 
                 sub_mock.assert_awaited_once()
                 self.assertTrue(self.bridge._stop_event.is_set())
@@ -553,6 +581,14 @@ class DeliverFinalMessageTest(unittest.IsolatedAsyncioTestCase):
                     ],
                 )
 
+                # Calling /restart idle when already idle sends its confirmation BEFORE systemctl.
+                self.bridge._stop_event.clear()
+                call_order.clear()
+                sub_mock.reset_mock()
+                await self.bridge._cmd_restart_idle(42)
+                await asyncio.sleep(0.03)
+                self.assertEqual(call_order, ["send_html", "systemctl"])
+
                 # --no-notify stores empty thread_ids and sends no startup message.
                 self.bridge._stop_event.clear()
                 send_plain.reset_mock()
@@ -560,7 +596,7 @@ class DeliverFinalMessageTest(unittest.IsolatedAsyncioTestCase):
                     mode="schedule", notify_thread_ids=[], check_update=False
                 )
                 self.assertEqual(res_silent["notify_thread_ids"], [])
-                await asyncio.sleep(0.08)
+                await asyncio.sleep(0.03)
                 self.assertTrue(self.bridge._stop_event.is_set())
                 silent_notice = json.loads(
                     self.bridge.store.get_meta("pending_startup_notice") or "{}"

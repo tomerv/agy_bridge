@@ -1209,7 +1209,6 @@ class BridgeEndToEndTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_idle_restart_via_cli_and_command_ignores_quota_hold_and_notifies_triggers(self) -> None:
         bridge1 = AgyBridge(self._make_config())
-        bridge1._idle_restart_grace_seconds = 0.15
         # Seed a quota-held topic with queued messages — must NOT block idle restart.
         bridge1._ensure_topic_provisioned(99, label="QuotaHeld")
         bridge1.store.upsert_quota_hold(
@@ -1244,6 +1243,7 @@ class BridgeEndToEndTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(cli_res["notify_thread_ids"], [42])
             self.assertEqual(cli_res["blockers"]["queued_items"], 0)
             self.assertEqual(cli_res["blockers"]["active_turns"], 1)
+            self.assertEqual(cli_res["blockers"]["in_flight_ops"], 0)
 
             self.tg_mock.push_update(self._msg("/restart idle", thread_id=77))
             await self._wait_until(

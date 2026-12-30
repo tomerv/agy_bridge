@@ -8,6 +8,7 @@ import logging
 import os
 import time
 from collections.abc import Awaitable, Callable
+from contextlib import AbstractContextManager, nullcontext
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -84,6 +85,7 @@ class BridgeIpcServer:
         message_exists_fn: Callable[[int], Awaitable[bool]] | None = None,
         get_topic_runtime_fn: Callable[[int], dict[str, Any]] | None = None,
         manage_idle_restart_fn: Callable[..., Awaitable[dict[str, Any]]] | None = None,
+        track_in_flight_fn: Callable[[], AbstractContextManager[None]] | None = None,
         trace: TraceLogger | None = None,
     ) -> None:
         self.sock_path = sock_path
@@ -98,6 +100,7 @@ class BridgeIpcServer:
         self._message_exists_fn = message_exists_fn
         self._get_topic_runtime = get_topic_runtime_fn
         self._manage_idle_restart = manage_idle_restart_fn
+        self._track_in_flight = track_in_flight_fn or nullcontext
         self._trace = trace
         self._server: asyncio.AbstractServer | None = None
 
@@ -248,6 +251,12 @@ class BridgeIpcServer:
         return items
 
     async def _handle_client(
+        self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+    ) -> None:
+        with self._track_in_flight():
+            await self._handle_client_impl(reader, writer)
+
+    async def _handle_client_impl(
         self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
     ) -> None:
         resp: dict[str, Any] = {"ok": False, "error": "empty request"}
@@ -621,9 +630,13 @@ class BridgeIpcServer:
                     raise ValueError("restart is not configured")
                 mode = str(req.get("mode") or "when_idle").strip().lower()
                 if mode == "status":
-                    res = await self._manage_idle_restart(mode="status")
+                    res = await self._manage_idle_restart(
+                        mode="status", exclude_self_in_flight=1
+                    )
                 elif mode == "cancel":
-                    res = await self._manage_idle_restart(mode="cancel")
+                    res = await self._manage_idle_restart(
+                        mode="cancel", exclude_self_in_flight=1
+                    )
                 elif mode in ("when_idle", "schedule", "idle"):
                     notify = bool(req.get("notify", True))
                     notify_tids: list[int] = []
@@ -645,6 +658,7 @@ class BridgeIpcServer:
                         mode="schedule",
                         notify_thread_ids=notify_tids,
                         check_update=check_update,
+                        exclude_self_in_flight=1,
                     )
                     log_tid = notify_tids[0] if len(notify_tids) == 1 else None
                 else:

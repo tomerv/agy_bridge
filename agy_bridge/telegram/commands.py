@@ -242,6 +242,12 @@ class BridgeCommandsMixin:
     async def _enqueue_control(
         self, tid: int, kind: str, arg: str, msg: Any
     ) -> None:
+        with self._track_in_flight():
+            await self._enqueue_control_impl(tid, kind, arg, msg)
+
+    async def _enqueue_control_impl(
+        self, tid: int, kind: str, arg: str, msg: Any
+    ) -> None:
         topic_label, label_auth = self._extract_topic_label_info(msg)
         self._ensure_topic_provisioned(tid, label=topic_label, overwrite_label=label_auth)
         msg_id = getattr(msg, "message_id", None)
@@ -342,7 +348,6 @@ class BridgeCommandsMixin:
                 )
                 return
         busy_or_queued = state.turn_busy or not state.queue.empty()
-        self._cancel_idle_restart_timer()
         ctrl_action = "queued" if busy_or_queued else "immediate"
         self._log_action(
             "control_enqueued",
@@ -462,6 +467,12 @@ class BridgeCommandsMixin:
         )
 
     async def _on_callback_query(
+        self, update: Update, context: ContextTypes.DEFAULT_TYPE
+    ) -> None:
+        with self._track_in_flight():
+            await self._on_callback_query_impl(update, context)
+
+    async def _on_callback_query_impl(
         self, update: Update, context: ContextTypes.DEFAULT_TYPE
     ) -> None:
         if not self._check_auth(update) or not update.callback_query:
@@ -714,6 +725,10 @@ class BridgeCommandsMixin:
     # --- Command Implementations ---
 
     async def _cmd_resume(self, thread_id: int) -> None:
+        with self._track_in_flight():
+            await self._cmd_resume_impl(thread_id)
+
+    async def _cmd_resume_impl(self, thread_id: int) -> None:
         hold = self.store.get_quota_hold(thread_id)
         if hold is None:
             self._log_action("cmd_resume", tid=thread_id, had_hold=False)
@@ -723,6 +738,10 @@ class BridgeCommandsMixin:
         await self._release_quota_hold(thread_id, reason="manual")
 
     async def _cmd_stop(self, thread_id: int, clear_queue: bool = False) -> None:
+        with self._track_in_flight():
+            await self._cmd_stop_impl(thread_id, clear_queue=clear_queue)
+
+    async def _cmd_stop_impl(self, thread_id: int, clear_queue: bool = False) -> None:
         if clear_queue:
             self._cancel_batch(("text", thread_id))
         hold = self.store.get_quota_hold(thread_id)
@@ -983,6 +1002,10 @@ class BridgeCommandsMixin:
         )
 
     async def _cmd_files(self, thread_id: int, arg: str) -> None:
+        with self._track_in_flight():
+            await self._cmd_files_impl(thread_id, arg)
+
+    async def _cmd_files_impl(self, thread_id: int, arg: str) -> None:
         t0 = time.monotonic()
         ws = self._ensure_topic_provisioned(thread_id)
         items = self.workspaces.list_recent_outbox(ws, limit=20)
@@ -1771,30 +1794,32 @@ class BridgeCommandsMixin:
                 self._restarting = False
 
     async def _cmd_restart_idle(self, thread_id: int) -> None:
-        res = await self._manage_idle_restart(
-            mode="schedule",
-            notify_thread_ids=[thread_id],
-            check_update=True,
-        )
-        blockers = res["blockers"]
-        if self._is_idle_for_restart(blockers):
-            msg = "🔄 Bridge is quiet — restarting shortly. You'll get a confirmation here once it's back."
-        elif res["already_pending"]:
-            wait_str = self._format_idle_blockers(blockers)
-            msg = (
-                f"⏳ Restart-when-quiet is already pending (waiting on {html.escape(wait_str)}) — "
-                "this topic will also be notified once restarted. "
-                "Send <code>/restart cancel</code> to cancel or <code>/restart</code> to restart now."
+        with self._track_in_flight():
+            res = await self._manage_idle_restart(
+                mode="schedule",
+                notify_thread_ids=[thread_id],
+                check_update=True,
+                exclude_self_in_flight=1,
             )
-        else:
-            wait_str = self._format_idle_blockers(blockers)
-            msg = (
-                f"⏳ Restart scheduled when quiet (currently waiting on {html.escape(wait_str)}). "
-                "New turns will continue to be accepted and delay the restart; "
-                "you'll get a confirmation here once it restarts. "
-                "Send <code>/restart cancel</code> to cancel or <code>/restart</code> to restart now."
-            )
-        await self._send_html(thread_id, msg)
+            blockers = res["blockers"]
+            if self._is_idle_for_restart(blockers):
+                msg = "🔄 Bridge is quiet — restarting now. You'll get a confirmation here once it's back."
+            elif res["already_pending"]:
+                wait_str = self._format_idle_blockers(blockers)
+                msg = (
+                    f"⏳ Restart-when-quiet is already pending (waiting on {html.escape(wait_str)}) — "
+                    "this topic will also be notified once restarted. "
+                    "Send <code>/restart cancel</code> to cancel or <code>/restart</code> to restart now."
+                )
+            else:
+                wait_str = self._format_idle_blockers(blockers)
+                msg = (
+                    f"⏳ Restart scheduled when quiet (currently waiting on {html.escape(wait_str)}). "
+                    "New turns will continue to be accepted and delay the restart; "
+                    "you'll get a confirmation here once it restarts. "
+                    "Send <code>/restart cancel</code> to cancel or <code>/restart</code> to restart now."
+                )
+            await self._send_html(thread_id, msg)
 
     async def _cmd_restart_cancel(self, thread_id: int) -> None:
         res = await self._manage_idle_restart(mode="cancel")
@@ -1804,7 +1829,7 @@ class BridgeCommandsMixin:
             await self._send_plain(thread_id, "No restart-when-quiet is currently scheduled.")
 
     async def _cmd_restart(self, thread_id: int) -> None:
-        self._cancel_idle_restart_timer()
+        self._cancel_idle_restart_task()
         norm_tid = self.workspaces.normalize_thread_id(thread_id)
         notify_tids = [norm_tid]
         for extra_tid in self._idle_restart_notify_tids:

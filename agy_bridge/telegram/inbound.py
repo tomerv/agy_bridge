@@ -38,6 +38,12 @@ class BridgeInboundMixin:
     async def _on_message(
         self, update: Update, context: ContextTypes.DEFAULT_TYPE
     ) -> None:
+        with self._track_in_flight():
+            await self._on_message_impl(update, context)
+
+    async def _on_message_impl(
+        self, update: Update, context: ContextTypes.DEFAULT_TYPE
+    ) -> None:
         if not self._check_auth(update) or not update.message:
             return
         msg = update.message
@@ -229,6 +235,12 @@ class BridgeInboundMixin:
         await self._enqueue_user_messages(thread_id, [msg], label=batch_label)
 
     async def _on_edited_message(
+        self, update: Update, context: ContextTypes.DEFAULT_TYPE
+    ) -> None:
+        with self._track_in_flight():
+            await self._on_edited_message_impl(update, context)
+
+    async def _on_edited_message_impl(
         self, update: Update, context: ContextTypes.DEFAULT_TYPE
     ) -> None:
         if not self._check_auth(update) or not update.edited_message:
@@ -549,6 +561,12 @@ class BridgeInboundMixin:
     async def _on_poll_answer(
         self, update: Update, context: ContextTypes.DEFAULT_TYPE
     ) -> None:
+        with self._track_in_flight():
+            await self._on_poll_answer_impl(update, context)
+
+    async def _on_poll_answer_impl(
+        self, update: Update, context: ContextTypes.DEFAULT_TYPE
+    ) -> None:
         self._record_update_id(update)
         pa = update.poll_answer
         if pa is None:
@@ -611,7 +629,6 @@ class BridgeInboundMixin:
         elif label and not buf.label:
             buf.label = label
         buf.messages.append(message)
-        self._cancel_idle_restart_timer()
         if buf.flush_task is not None and not buf.flush_task.done():
             buf.flush_task.cancel()
 
@@ -620,14 +637,12 @@ class BridgeInboundMixin:
                 await asyncio.sleep(delay)
             except asyncio.CancelledError:
                 return
-            popped = self._batches.pop(key, None)
-            try:
+            with self._track_in_flight():
+                popped = self._batches.pop(key, None)
                 if popped and popped.messages:
                     await self._enqueue_user_messages(
                         popped.thread_id, popped.messages, label=popped.label
                     )
-            finally:
-                self._maybe_schedule_idle_restart()
 
         buf.flush_task = asyncio.create_task(_flush())
 
@@ -872,7 +887,6 @@ class BridgeInboundMixin:
             return
 
         state = self._get_topic_state(thread_id)
-        self._cancel_idle_restart_timer()
         if self.config.mid_turn_mode == "send-immediately" and state.turn_busy:
             if state.active_kind == "compact":
                 self._log_action(

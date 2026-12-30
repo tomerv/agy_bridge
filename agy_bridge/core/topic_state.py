@@ -303,6 +303,7 @@ class TopicState:
     active_run: Any = None
     active_started_at: float | None = None
     turn_busy: bool = False
+    worker_active: bool = False
     active_kind: str | None = None
     steered: bool = False
     pending_cancel: bool = False
