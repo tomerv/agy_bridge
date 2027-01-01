@@ -26,6 +26,8 @@ from agy_bridge.core.topic_state import (
 from agy_bridge.core.workspace import GENERAL_THREAD_ID, resolve_topic_label
 from agy_bridge.telegram.formatters import (
     DiskUsage,
+    WeeklyQuotaCycle,
+    build_weekly_quota_cycle,
     format_cost_html,
     format_duration_str,
     format_size,
@@ -33,6 +35,8 @@ from agy_bridge.telegram.formatters import (
     format_turn_cost_html,
     format_usage_html,
     format_usd,
+    format_weekly_cycle_subtitle,
+    project_weekly_quota_cycle,
     read_uptime_str,
     resolve_model_label,
 )
@@ -59,7 +63,7 @@ BOT_COMMANDS = [
     BotCommand("status", "Show system, bridge, agy/ACP versions, and topic status"),
     BotCommand("files", "List or re-send artifacts in this topic's outbox"),
     BotCommand("usage", "Show model quota usage (/usage raw for raw JSON)"),
-    BotCommand("cost", "Show estimated API $ cost (24h, 7d, 30d, topic, all)"),
+    BotCommand("cost", "Show estimated API $ cost (cycle, 24h, 7d, 30d, topic, all)"),
     BotCommand("model", "View or switch the model / Orchestrator pair for this topic"),
     BotCommand("restart", "Restart the bridge now (/restart idle to wait until quiet, /restart cancel)"),
     BotCommand("reboot", "Reboot the machine hosting the service"),
@@ -1113,6 +1117,168 @@ class BridgeCommandsMixin:
             elapsed_ms=round((time.monotonic() - t0) * 1000, 1),
         )
 
+    async def _send_status_placeholder(
+        self, thread_id: int, text: str
+    ) -> int | None:
+        if remaining_retry_wait(self.config.allowed_chat_id) > 0:
+            return None
+        try:
+            sent = await send_message_safe(
+                self.app.bot,
+                self.config.allowed_chat_id,
+                thread_id,
+                text,
+                parse_mode=None,
+                retry_on_flood=False,
+            )
+            mid = getattr(sent, "message_id", None)
+            if isinstance(mid, int):
+                self.store.note_message_id(thread_id, mid)
+                return mid
+        except Exception as exc:
+            LOGGER.debug("Failed sending status placeholder: %s", exc)
+        return None
+
+    async def _deliver_or_edit(
+        self,
+        thread_id: int,
+        status_msg_id: int | None,
+        final_text: str,
+        *,
+        parse_mode: str | None,
+    ) -> None:
+        if status_msg_id is not None:
+            try:
+                edited = await edit_message_safe(
+                    self.app.bot,
+                    self.config.allowed_chat_id,
+                    status_msg_id,
+                    final_text,
+                    parse_mode=parse_mode,
+                )
+                if edited is not None:
+                    preview = (
+                        _html_to_preview(final_text)
+                        if parse_mode == "HTML"
+                        else final_text
+                    )
+                    edit_meta = extract_message_metadata(edited)
+                    self.store.record_message(
+                        status_msg_id,
+                        thread_id,
+                        SENDER_BOT_BRIDGE,
+                        preview,
+                        kind="text",
+                        full_text=preview,
+                        sent_at=edit_meta["sent_at"],
+                        edited=True,
+                        edited_at=edit_meta["edited_at"],
+                    )
+                    return
+            except Exception as edit_exc:
+                LOGGER.debug(
+                    "Failed editing status message %s: %s",
+                    status_msg_id,
+                    edit_exc,
+                )
+        if parse_mode == "HTML":
+            await self._send_html(thread_id, final_text)
+        else:
+            await self._send_plain(thread_id, final_text)
+
+    async def _resolve_weekly_quota_cycle(
+        self, thread_id: int, ws: Path, *, now_ts: float
+    ) -> tuple[WeeklyQuotaCycle | None, str | None, int | None, bool]:
+        """Resolve current 7-day quota cycle from cache or live `/usage`."""
+        cached = self.store.get_weekly_quota_reset()
+        primary_cf = self.config.primary_group_name.strip().casefold()
+        cached_matches = (
+            cached is not None and str(cached["group"]).strip().casefold() == primary_cf
+        )
+        if cached_matches and cached is not None and float(cached["reset_ts"]) > now_ts:
+            return (
+                build_weekly_quota_cycle(
+                    str(cached["group"]),
+                    float(cached["reset_ts"]),
+                    str(cached["reset_iso"]),
+                ),
+                None,
+                None,
+                True,
+            )
+
+        usage_task: asyncio.Task[Any] = asyncio.create_task(
+            self.runner.get_usage(cwd=ws)
+        )
+        status_msg_id = await self._send_status_placeholder(
+            thread_id, "⏳ Checking quota cycle..."
+        )
+        try:
+            usage = await usage_task
+        except Exception as exc:
+            if cached_matches and cached is not None:
+                return (
+                    project_weekly_quota_cycle(
+                        str(cached["group"]),
+                        float(cached["reset_ts"]),
+                        now_ts=now_ts,
+                        stale_fallback=True,
+                    ),
+                    None,
+                    status_msg_id,
+                    False,
+                )
+            return (
+                None,
+                f"Failed to query agy /usage for weekly reset: {format_exception_text(exc)}",
+                status_msg_id,
+                False,
+            )
+        except BaseException:
+            if not usage_task.done():
+                usage_task.cancel()
+            elif not usage_task.cancelled():
+                usage_task.exception()
+            raise
+
+        cycle = self._record_weekly_reset_from_usage(usage, now_ts=now_ts)
+        if cycle is not None:
+            return cycle, None, status_msg_id, False
+        if cached_matches and cached is not None:
+            return (
+                project_weekly_quota_cycle(
+                    str(cached["group"]),
+                    float(cached["reset_ts"]),
+                    now_ts=now_ts,
+                    stale_fallback=False,
+                ),
+                None,
+                status_msg_id,
+                False,
+            )
+
+        primary_disabled = False
+        for grp in usage.get("groups") or []:
+            if (
+                isinstance(grp, dict)
+                and str(grp.get("name") or "").strip().casefold() == primary_cf
+            ):
+                primary_disabled = bool(grp.get("weekly_disabled"))
+                break
+        if primary_disabled:
+            return (
+                None,
+                f"{self.config.primary_group_name} weekly quota bucket is disabled.",
+                status_msg_id,
+                False,
+            )
+        return (
+            None,
+            f"No active 7-day reset timestamp returned by /usage yet ({self.config.primary_group_name} weekly quota may be at 100% unused).",
+            status_msg_id,
+            False,
+        )
+
     async def _cmd_usage(self, thread_id: int, arg: str = "") -> None:
         t0 = time.monotonic()
         mode = arg.strip().lower()
@@ -1138,64 +1304,10 @@ class BridgeCommandsMixin:
             else self.runner.get_usage(cwd=ws)
         )
         status_msg_id: int | None = None
-
-        async def _finish(final_text: str, *, parse_mode: str | None) -> None:
-            if status_msg_id is not None:
-                try:
-                    edited = await edit_message_safe(
-                        self.app.bot,
-                        self.config.allowed_chat_id,
-                        status_msg_id,
-                        final_text,
-                        parse_mode=parse_mode,
-                    )
-                    if edited is not None:
-                        preview = (
-                            _html_to_preview(final_text)
-                            if parse_mode == "HTML"
-                            else final_text
-                        )
-                        edit_meta = extract_message_metadata(edited)
-                        self.store.record_message(
-                            status_msg_id,
-                            thread_id,
-                            SENDER_BOT_BRIDGE,
-                            preview,
-                            kind="text",
-                            full_text=preview,
-                            sent_at=edit_meta["sent_at"],
-                            edited=True,
-                            edited_at=edit_meta["edited_at"],
-                        )
-                        return
-                except Exception as edit_exc:
-                    LOGGER.debug(
-                        "Failed editing /usage status message %s: %s",
-                        status_msg_id,
-                        edit_exc,
-                    )
-            if parse_mode == "HTML":
-                await self._send_html(thread_id, final_text)
-            else:
-                await self._send_plain(thread_id, final_text)
-
         try:
-            if remaining_retry_wait(self.config.allowed_chat_id) <= 0:
-                try:
-                    sent = await send_message_safe(
-                        self.app.bot,
-                        self.config.allowed_chat_id,
-                        thread_id,
-                        "⏳ Checking usage...",
-                        parse_mode=None,
-                        retry_on_flood=False,
-                    )
-                    mid = getattr(sent, "message_id", None)
-                    if isinstance(mid, int):
-                        status_msg_id = mid
-                        self.store.note_message_id(thread_id, status_msg_id)
-                except Exception as exc:
-                    LOGGER.debug("Failed sending /usage status placeholder: %s", exc)
+            status_msg_id = await self._send_status_placeholder(
+                thread_id, "⏳ Checking usage..."
+            )
             usage = await usage_task
         except Exception as exc:
             err_text = format_exception_text(exc)
@@ -1208,7 +1320,12 @@ class BridgeCommandsMixin:
                 error=err_text,
                 level=logging.WARNING,
             )
-            await _finish(f"⚠️ Failed to query agy /usage: {err_text}", parse_mode=None)
+            await self._deliver_or_edit(
+                thread_id,
+                status_msg_id,
+                f"⚠️ Failed to query agy /usage: {err_text}",
+                parse_mode=None,
+            )
             return
         except BaseException:
             if not usage_task.done():
@@ -1235,7 +1352,9 @@ class BridgeCommandsMixin:
                     else f"<pre>{esc}</pre>"
                 )
 
-            await _finish(_wrap_raw(chunks[0]), parse_mode="HTML")
+            await self._deliver_or_edit(
+                thread_id, status_msg_id, _wrap_raw(chunks[0]), parse_mode="HTML"
+            )
             for extra in chunks[1:]:
                 await self._send_html(thread_id, _wrap_raw(extra))
             self._log_action(
@@ -1248,20 +1367,44 @@ class BridgeCommandsMixin:
             return
 
         now_ts = time.time()
+        cycle = self._record_weekly_reset_from_usage(usage, now_ts=now_ts)
+        if cycle is None:
+            cached = self.store.get_weekly_quota_reset()
+            primary_cf = self.config.primary_group_name.strip().casefold()
+            if cached is not None and str(cached["group"]).strip().casefold() == primary_cf:
+                r_ts = float(cached["reset_ts"])
+                if r_ts > now_ts:
+                    cycle = build_weekly_quota_cycle(
+                        str(cached["group"]), r_ts, str(cached["reset_iso"])
+                    )
+                else:
+                    cycle = project_weekly_quota_cycle(
+                        str(cached["group"]), r_ts, now_ts=now_ts, stale_fallback=False
+                    )
+
         c24 = self.store.summarize_costs(since_ts=now_ts - 86400)
-        c7 = self.store.summarize_costs(since_ts=now_ts - 7 * 86400)
-        spend_footer = (
-            f"<b>Bridge spend:</b> 24h {format_usd(c24['total_usd'], estimated=bool(c24['any_estimated']))} · "
-            f"7d {format_usd(c7['total_usd'], estimated=bool(c7['any_estimated']))} (<code>/cost</code> for details)"
-            if int(c7.get("turns") or 0) > 0
-            else None
-        )
+        if cycle is not None:
+            c_cycle = self.store.summarize_costs(since_ts=cycle.start_ts)
+            spend_footer = (
+                f"<b>Bridge spend:</b> 24h {format_usd(c24['total_usd'], estimated=bool(c24['any_estimated']))} · "
+                f"cycle {format_usd(c_cycle['total_usd'], estimated=bool(c_cycle['any_estimated']))} (<code>/cost</code> for details)"
+                if int(c_cycle.get("turns") or 0) > 0 or int(c24.get("turns") or 0) > 0
+                else None
+            )
+        else:
+            c7 = self.store.summarize_costs(since_ts=now_ts - 7 * 86400)
+            spend_footer = (
+                f"<b>Bridge spend:</b> 24h {format_usd(c24['total_usd'], estimated=bool(c24['any_estimated']))} · "
+                f"7d {format_usd(c7['total_usd'], estimated=bool(c7['any_estimated']))} (<code>/cost</code> for details)"
+                if int(c7.get("turns") or 0) > 0
+                else None
+            )
         text = format_usage_html(
             usage,
             self.config.low_quota_threshold_percent,
             spend_footer=spend_footer,
         )
-        await _finish(text, parse_mode="HTML")
+        await self._deliver_or_edit(thread_id, status_msg_id, text, parse_mode="HTML")
         self._log_action(
             "cmd_usage",
             tid=thread_id,
@@ -1272,15 +1415,51 @@ class BridgeCommandsMixin:
 
     async def _cmd_cost(self, thread_id: int, arg: str = "") -> None:
         t0 = time.monotonic()
-        self._ensure_topic_provisioned(thread_id)
+        ws = self._ensure_topic_provisioned(thread_id)
         topic_row = self.store.get_topic(thread_id) or {}
         label = resolve_topic_label(thread_id, topic_row.get("label"))
         mode = arg.strip().lower()
         now_ts = time.time()
-        if mode in ("", "24h", "1d"):
-            title = "Past 24h"
-            since_ts: float | None = now_ts - 86400
+        subtitle: str | None = None
+        status_msg_id: int | None = None
+        extra_log: dict[str, Any] = {}
+        if mode in ("", "cycle", "quota", "reset", "week"):
+            cycle, cycle_err, status_msg_id, cache_hit = (
+                await self._resolve_weekly_quota_cycle(thread_id, ws, now_ts=now_ts)
+            )
+            if cycle is None:
+                err_html = (
+                    f"⚠️ {html.escape(cycle_err or 'Unable to determine current 7-day quota cycle.')}"
+                    "\n\n<i>Try <code>/cost 7d</code> or <code>/cost 24h</code> instead.</i>"
+                )
+                await self._deliver_or_edit(
+                    thread_id, status_msg_id, err_html, parse_mode="HTML"
+                )
+                self._log_action(
+                    "cmd_cost",
+                    tid=thread_id,
+                    mode="cycle",
+                    ok=False,
+                    error=cycle_err,
+                    elapsed_ms=round((time.monotonic() - t0) * 1000, 1),
+                    level=logging.WARNING,
+                )
+                return
+            title = "Current 7d Cycle"
+            subtitle = format_weekly_cycle_subtitle(cycle)
+            since_ts: float | None = cycle.start_ts
             filter_tid: int | None = None
+            show_by_topic = True
+            mode_lbl = "cycle"
+            extra_log = {
+                "cache_hit": cache_hit,
+                "projected": cycle.projected,
+                "stale_fallback": cycle.stale_fallback,
+            }
+        elif mode in ("24h", "1d"):
+            title = "Past 24h"
+            since_ts = now_ts - 86400
+            filter_tid = None
             show_by_topic = True
             mode_lbl = "24h"
         elif mode == "7d":
@@ -1317,7 +1496,7 @@ class BridgeCommandsMixin:
                 elapsed_ms=round((time.monotonic() - t0) * 1000, 1),
             )
             await self._send_html(
-                thread_id, "Usage: <code>/cost [24h|7d|30d|topic|all]</code>"
+                thread_id, "Usage: <code>/cost [cycle|24h|7d|30d|topic|all]</code>"
             )
             return
 
@@ -1331,13 +1510,14 @@ class BridgeCommandsMixin:
         last_turn = self.store.get_latest_turn_cost(thread_id=thread_id)
         text = format_cost_html(
             title=title,
+            subtitle=subtitle,
             summary=summary,
             topic_label=label,
             session_summary=session_summary,
             last_turn=last_turn,
             show_by_topic=show_by_topic,
         )
-        await self._send_html(thread_id, text)
+        await self._deliver_or_edit(thread_id, status_msg_id, text, parse_mode="HTML")
         self._log_action(
             "cmd_cost",
             tid=thread_id,
@@ -1346,6 +1526,7 @@ class BridgeCommandsMixin:
             total_usd=summary.get("total_usd"),
             ok=True,
             elapsed_ms=round((time.monotonic() - t0) * 1000, 1),
+            **extra_log,
         )
 
     async def _cmd_cost_for_reply(self, thread_id: int, reply_msg: Any) -> None:

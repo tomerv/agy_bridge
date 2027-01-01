@@ -14,10 +14,13 @@ sys.path.insert(0, str(BRIDGE_DIR))
 
 from agy_bridge.core.config import BridgeConfig  # noqa: E402
 from agy_bridge.telegram.formatters import (  # noqa: E402
+    WEEKLY_QUOTA_INTERVAL_SECONDS,
     AcpStatusInfo,
     DiskUsage,
+    build_weekly_quota_cycle,
     describe_watchdog_bootstatus,
     extract_inline_runtime_error,
+    extract_weekly_reset_from_usage,
     find_depleted_quota,
     format_cost_html,
     format_cost_model_name,
@@ -34,9 +37,11 @@ from agy_bridge.telegram.formatters import (  # noqa: E402
     format_turn_interval,
     format_usage_html,
     format_usd,
+    format_weekly_cycle_subtitle,
     format_weekly_reset,
     is_stale_model_error_text,
     progress_bar,
+    project_weekly_quota_cycle,
     read_boot_id,
     read_git_rev,
     read_watchdog_bootstatus,
@@ -670,6 +675,7 @@ class FormattersAndModelsTest(unittest.TestCase):
 
         full_html = format_cost_html(
             title="Past 24h",
+            subtitle="Gemini Models: Dec 27 06:14 – Jan 03 06:14 UTC (resets in 2d 0h 0m)",
             summary={
                 "turns": 3,
                 "total_tokens": 1_500_000,
@@ -701,6 +707,11 @@ class FormattersAndModelsTest(unittest.TestCase):
             },
         )
         self.assertIn("Estimated API Cost — Past 24h", full_html)
+        self.assertIn(
+            "<i>Gemini Models: Dec 27 06:14 – Jan 03 06:14 UTC (resets in 2d 0h 0m)</i>",
+            full_html,
+        )
+        self.assertIn("Views: /cost cycle · /cost 24h · /cost 7d · /cost 30d · /cost topic · /cost all", full_html)
         self.assertNotIn("Past 7d:", full_html)
         self.assertIn("\n  • <b>Session:</b> $0.300 (2 turns · 900K tok)\n  • <b>Last turn:</b> $0.072 (2m 25s · 250K tok — Gemini 4 Neon $0.036 + Gemini 4 Hydrogen $0.036)", full_html)
 
@@ -907,6 +918,141 @@ class FormattersAndModelsTest(unittest.TestCase):
         self.assertIn("<b>Total:</b> ~$0.250 (range $0.180–$0.320)", ts_html)
         self.assertIn("• <b>Turn:</b> compact · ERROR · Gemini 4 Neon", ts_html)
         self.assertIn("<i>Matched by timestamp (recorded before exact message linking)</i>", ts_html)
+
+    def test_weekly_quota_cycle_helpers_and_subtitle(self) -> None:
+        # Matches primary group case-insensitively
+        extracted = extract_weekly_reset_from_usage(
+            {
+                "groups": [
+                    {
+                        "name": "Claude and GPT models",
+                        "weekly_reset": "2027-01-05T10:00:00Z",
+                    },
+                    {
+                        "name": "gemini models",
+                        "weekly_reset": "2027-01-03T06:14:02Z",
+                    },
+                ]
+            },
+            "Gemini Models",
+        )
+        assert extracted is not None
+        self.assertEqual(extracted[0], "gemini models")
+        self.assertEqual(extracted[2], "2027-01-03T06:14:02Z")
+
+        # Does NOT fall back to another group when primary exists with weekly_reset=None
+        self.assertIsNone(
+            extract_weekly_reset_from_usage(
+                {
+                    "groups": [
+                        {
+                            "name": "Gemini Models",
+                            "weekly_reset": None,
+                        },
+                        {
+                            "name": "Claude and GPT models",
+                            "weekly_reset": "2027-01-05T10:00:00Z",
+                        },
+                    ]
+                },
+                "Gemini Models",
+            )
+        )
+
+        # Disabled primary bucket returns None even if reset_time present
+        self.assertIsNone(
+            extract_weekly_reset_from_usage(
+                {
+                    "groups": [
+                        {
+                            "name": "Gemini Models",
+                            "weekly_disabled": True,
+                            "weekly_reset": "2027-01-03T06:14:02Z",
+                        },
+                        {
+                            "name": "Claude and GPT models",
+                            "weekly_reset": "2027-01-05T10:00:00Z",
+                        },
+                    ]
+                },
+                "Gemini Models",
+            )
+        )
+
+        # Epoch / invalid timestamps ignored; fallback only when primary absent
+        self.assertIsNone(
+            extract_weekly_reset_from_usage(
+                {
+                    "groups": [
+                        {"name": "Other", "weekly_reset": "1970-01-01T00:00:00Z"},
+                        {"name": "Other2", "weekly_reset": "bad-date"},
+                    ]
+                },
+                "Gemini Models",
+            )
+        )
+        fallback = extract_weekly_reset_from_usage(
+            {
+                "groups": [
+                    {
+                        "name": "Claude and GPT models",
+                        "weekly_reset": "2027-01-05T10:00:00Z",
+                    }
+                ]
+            },
+            "Gemini Models",
+        )
+        assert fallback is not None
+        self.assertEqual(fallback[0], "Claude and GPT models")
+
+        reset_dt = datetime(2027, 1, 3, 6, 14, 2, tzinfo=timezone.utc)
+        cycle = build_weekly_quota_cycle(
+            "Gemini Models", reset_dt.timestamp(), "2027-01-03T06:14:02Z"
+        )
+        self.assertEqual(cycle.start_ts, reset_dt.timestamp() - WEEKLY_QUOTA_INTERVAL_SECONDS)
+        self.assertFalse(cycle.projected)
+
+        # Project at exact boundary, mid-week, and multi-week gap
+        p0 = project_weekly_quota_cycle(
+            "Gemini Models", reset_dt.timestamp(), now_ts=reset_dt.timestamp()
+        )
+        self.assertTrue(p0.projected)
+        self.assertEqual(p0.start_ts, reset_dt.timestamp())
+        self.assertEqual(p0.reset_ts, reset_dt.timestamp() + WEEKLY_QUOTA_INTERVAL_SECONDS)
+
+        p_mid = project_weekly_quota_cycle(
+            "Gemini Models", reset_dt.timestamp(), now_ts=reset_dt.timestamp() + 3600
+        )
+        self.assertEqual(p_mid.start_ts, reset_dt.timestamp())
+
+        p_gap = project_weekly_quota_cycle(
+            "Gemini Models",
+            reset_dt.timestamp(),
+            now_ts=reset_dt.timestamp() + WEEKLY_QUOTA_INTERVAL_SECONDS + 120,
+            stale_fallback=True,
+        )
+        self.assertEqual(p_gap.start_ts, reset_dt.timestamp() + WEEKLY_QUOTA_INTERVAL_SECONDS)
+        self.assertTrue(p_gap.stale_fallback)
+        self.assertLess(p_gap.start_ts, reset_dt.timestamp() + WEEKLY_QUOTA_INTERVAL_SECONDS + 120)
+        self.assertGreater(p_gap.reset_ts, reset_dt.timestamp() + WEEKLY_QUOTA_INTERVAL_SECONDS + 120)
+
+        now_ref = datetime(2027, 1, 1, 6, 14, 2, tzinfo=timezone.utc)
+        self.assertEqual(
+            format_weekly_cycle_subtitle(cycle, now=now_ref),
+            "Gemini Models: Dec 27 06:14 – Jan 03 06:14 UTC (resets in 2d 0h 0m)",
+        )
+        self.assertEqual(
+            format_weekly_cycle_subtitle(cycle, now=reset_dt),
+            "Gemini Models: Dec 27 06:14 – Jan 03 06:14 UTC (resets soon)",
+        )
+        self.assertEqual(
+            format_weekly_cycle_subtitle(p0, now=reset_dt),
+            "Gemini Models: Jan 03 06:14 – Jan 10 06:14 UTC (since last reset; new cycle not active yet)",
+        )
+        self.assertEqual(
+            format_weekly_cycle_subtitle(p_gap, now=reset_dt),
+            "Gemini Models: Jan 10 06:14 – Jan 17 06:14 UTC (estimated from cached reset; /usage unavailable)",
+        )
 
 
 if __name__ == "__main__":

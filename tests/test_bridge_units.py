@@ -9,6 +9,7 @@ import tempfile
 import time
 import unittest
 import xml.etree.ElementTree as ET
+from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -2284,7 +2285,7 @@ class DeliverFinalMessageTest(unittest.IsolatedAsyncioTestCase):
             },
             finished_at=now_ts - 60,
         )
-        # Older turn outside 24h but inside 7d
+        # Older turn inside current cycle (3d window starts at now - 3d)
         self.bridge.store.record_turn_cost(
             thread_id=1,
             conversation_id="conv-1",
@@ -2295,36 +2296,83 @@ class DeliverFinalMessageTest(unittest.IsolatedAsyncioTestCase):
             total_tokens=10_000,
             token_usage={"input": 8_000, "cache_read": 0, "output": 2_000, "thinking": 0, "total": 10_000},
             cost_usd={"pricing_model": "gemini-helium", "input_usd": 0.012, "cache_read_usd": 0.0, "output_usd": 0.015, "thinking_usd": 0.0, "total_usd": 0.027, "estimated": False},
-            finished_at=now_ts - 3 * 86400,
+            finished_at=now_ts - 2 * 86400,
         )
+        # Turn inside rolling 7d but BEFORE current cycle start (now - 5d < now - 3d)
+        self.bridge.store.record_turn_cost(
+            thread_id=1,
+            conversation_id="conv-1",
+            kind="prompt",
+            model="gemini-helium-low",
+            status="SUCCESS",
+            duration_s=4.0,
+            total_tokens=20_000,
+            token_usage={"input": 16_000, "cache_read": 0, "output": 4_000, "thinking": 0, "total": 20_000},
+            cost_usd={"pricing_model": "gemini-helium", "input_usd": 0.02, "cache_read_usd": 0.0, "output_usd": 0.03, "thinking_usd": 0.0, "total_usd": 0.05, "estimated": False},
+            finished_at=now_ts - 5 * 86400,
+        )
+
+        reset_iso = datetime.fromtimestamp(now_ts + 4 * 86400, tz=timezone.utc).strftime(
+            "%Y-%m-%dT%H:%M:%SZ"
+        )
+        usage_with_reset = {
+            "groups": [
+                {
+                    "name": "Gemini Models",
+                    "five_hour_pct": 80.0,
+                    "weekly_pct": 70.0,
+                    "weekly_reset": reset_iso,
+                }
+            ]
+        }
 
         sent_html: list[str] = []
 
         async def _capture_html(tid: int, text: str, **kwargs: object) -> None:
             sent_html.append(text)
 
-        with mock.patch.object(self.bridge, "_send_html", side_effect=_capture_html):
+        usage_mock = mock.AsyncMock(return_value=usage_with_reset)
+        with (
+            mock.patch.object(self.bridge.runner, "get_usage", new=usage_mock),
+            mock.patch.object(self.bridge, "_send_html", side_effect=_capture_html),
+            mock.patch("agy_bridge.telegram.commands.send_message_safe", new=mock.AsyncMock(return_value=None)),
+        ):
             await self.bridge._cmd_cost(42, "")
+            await self.bridge._cmd_cost(42, "cycle")
+            await self.bridge._cmd_cost(42, "quota")
+            await self.bridge._cmd_cost(42, "24h")
             await self.bridge._cmd_cost(42, "7d")
             await self.bridge._cmd_cost(42, "30d")
             await self.bridge._cmd_cost(42, "topic")
             await self.bridge._cmd_cost(42, "all")
             await self.bridge._cmd_cost(42, "bogus")
 
-        self.assertIn("Past 24h", sent_html[0])
-        self.assertIn("$0.120 (1 turn", sent_html[0])
+        # First /cost queried /usage once; subsequent /cost cycle and /cost quota hit cache
+        self.assertEqual(usage_mock.await_count, 1)
+        cached = self.bridge.store.get_weekly_quota_reset()
+        assert cached is not None
+        self.assertEqual(cached["reset_iso"], reset_iso)
+
+        self.assertIn("Current 7d Cycle", sent_html[0])
+        self.assertIn("Gemini Models:", sent_html[0])
+        self.assertIn("$0.147 (2 turns", sent_html[0])
         self.assertIn("• <b>Session:</b> $0.120", sent_html[0])
         self.assertRegex(
             sent_html[0],
             r"• <b>Last turn:</b> \$0\.120 \((?:[A-Z][a-z]{2} \d{2} )?\d{2}:\d{2}:\d{2}–(?:[A-Z][a-z]{2} \d{2} )?\d{2}:\d{2}:\d{2} · 30s · 200K tok",
         )
-        self.assertIn("Past 7d", sent_html[1])
+        self.assertIn("Current 7d Cycle", sent_html[1])
         self.assertIn("$0.147 (2 turns", sent_html[1])
-        self.assertIn("Past 30d", sent_html[2])
-        self.assertIn("Topic: News", sent_html[3])
-        self.assertNotIn("<b>By topic</b>", sent_html[3])
-        self.assertIn("All Time", sent_html[4])
-        self.assertIn("Usage: <code>/cost [24h|7d|30d|topic|all]</code>", sent_html[5])
+        self.assertIn("Current 7d Cycle", sent_html[2])
+        self.assertIn("Past 24h", sent_html[3])
+        self.assertIn("$0.120 (1 turn", sent_html[3])
+        self.assertIn("Past 7d", sent_html[4])
+        self.assertIn("$0.197 (3 turns", sent_html[4])
+        self.assertIn("Past 30d", sent_html[5])
+        self.assertIn("Topic: News", sent_html[6])
+        self.assertNotIn("<b>By topic</b>", sent_html[6])
+        self.assertIn("All Time", sent_html[7])
+        self.assertIn("Usage: <code>/cost [cycle|24h|7d|30d|topic|all]</code>", sent_html[8])
 
         # /status includes 1-line Spend summary
         sent_html.clear()
@@ -2336,7 +2384,22 @@ class DeliverFinalMessageTest(unittest.IsolatedAsyncioTestCase):
             await self.bridge._cmd_status(42)
         self.assertIn("• <b>Spend:</b> session $0.120 (1 turn) · last $0.120", sent_html[0])
 
-        # /usage includes compact Bridge spend footer
+        # /usage with weekly_reset shows 24h + cycle spend
+        sent_html.clear()
+        with (
+            mock.patch.object(
+                self.bridge.runner,
+                "get_usage",
+                new=mock.AsyncMock(return_value=usage_with_reset),
+            ),
+            mock.patch.object(self.bridge, "_send_html", side_effect=_capture_html),
+            mock.patch("agy_bridge.telegram.commands.send_message_safe", new=mock.AsyncMock(return_value=None)),
+        ):
+            await self.bridge._cmd_usage(42)
+        self.assertIn("Bridge spend:</b> 24h $0.120 · cycle $0.147", sent_html[0])
+
+        # /usage falls back to rolling 7d when neither live response nor cache has a reset
+        self.bridge.store.delete_meta("weekly_quota_reset")
         sent_html.clear()
         with (
             mock.patch.object(
@@ -2348,7 +2411,7 @@ class DeliverFinalMessageTest(unittest.IsolatedAsyncioTestCase):
             mock.patch("agy_bridge.telegram.commands.send_message_safe", new=mock.AsyncMock(return_value=None)),
         ):
             await self.bridge._cmd_usage(42)
-        self.assertIn("Bridge spend:</b> 24h $0.120 · 7d $0.147", sent_html[0])
+        self.assertIn("Bridge spend:</b> 24h $0.120 · 7d $0.197", sent_html[0])
 
         # _run_turn persists completed turn cost into SessionStore
         fake_res = AgyTurnResult(
@@ -2547,12 +2610,20 @@ class DeliverFinalMessageTest(unittest.IsolatedAsyncioTestCase):
             st.turn_busy = False
             st.active_source_msg_ids.clear()
 
-            # 5. Forum topic root reply is ignored -> window summary
+            # 5. Forum topic root reply is ignored -> default window summary (Current 7d Cycle)
+            reset_iso = datetime.fromtimestamp(time.time() + 3 * 86400, tz=timezone.utc).strftime(
+                "%Y-%m-%dT%H:%M:%SZ"
+            )
+            self.bridge.store.set_weekly_quota_reset(
+                group="Gemini Models",
+                reset_ts=time.time() + 3 * 86400,
+                reset_iso=reset_iso,
+            )
             await self.bridge._on_cmd_cost(
                 _make_update(604, reply_to=SimpleNamespace(message_id=42, forum_topic_created=object(), text=None, date=datetime.now(timezone.utc))),
                 ctx_empty,
             )
-            self.assertIn("Estimated API Cost — Past 24h", sent_html[-1])
+            self.assertIn("Estimated API Cost — Current 7d Cycle", sent_html[-1])
 
             # 6. Reply with explicit arg -> window summary
             await self.bridge._on_cmd_cost(
@@ -2560,6 +2631,145 @@ class DeliverFinalMessageTest(unittest.IsolatedAsyncioTestCase):
                 ctx_7d,
             )
             self.assertIn("Estimated API Cost — Past 7d", sent_html[-1])
+
+    async def test_cmd_cost_cycle_expiry_projection_and_error_fallbacks(self) -> None:
+        self.bridge._ensure_topic_provisioned(42, label="News")
+        now_ts = time.time()
+        expired_ts = now_ts - 3600.0
+        expired_iso = datetime.fromtimestamp(expired_ts, tz=timezone.utc).strftime(
+            "%Y-%m-%dT%H:%M:%SZ"
+        )
+        # Turn from 2h ago (belongs to previous cycle, within 24h)
+        self.bridge.store.record_turn_cost(
+            thread_id=42,
+            conversation_id="conv-prev",
+            kind="prompt",
+            model="gemini-helium-low",
+            status="SUCCESS",
+            duration_s=5.0,
+            total_tokens=10_000,
+            token_usage={"input": 8_000, "cache_read": 0, "output": 2_000, "thinking": 0, "total": 10_000},
+            cost_usd={"pricing_model": "gemini-helium", "input_usd": 0.02, "cache_read_usd": 0.0, "output_usd": 0.03, "thinking_usd": 0.0, "total_usd": 0.05, "estimated": False},
+            finished_at=now_ts - 7200.0,
+        )
+
+        sent_html: list[str] = []
+
+        async def _capture_html(tid: int, text: str, **kwargs: object) -> None:
+            sent_html.append(text)
+
+        # 1. Expired cache + /usage returns None (100% remaining right after reset) -> projects forward without overwriting cache
+        self.bridge.store.set_weekly_quota_reset(
+            group="Gemini Models",
+            reset_ts=expired_ts,
+            reset_iso=expired_iso,
+        )
+        with (
+            mock.patch.object(
+                self.bridge.runner,
+                "get_usage",
+                new=mock.AsyncMock(
+                    return_value={
+                        "groups": [
+                            {"name": "Gemini Models", "five_hour_pct": 100.0, "weekly_pct": 100.0, "weekly_reset": None}
+                        ]
+                    }
+                ),
+            ),
+            mock.patch.object(self.bridge, "_send_html", side_effect=_capture_html),
+            mock.patch("agy_bridge.telegram.commands.send_message_safe", new=mock.AsyncMock(return_value=None)),
+        ):
+            await self.bridge._cmd_cost(42, "cycle")
+            await self.bridge._cmd_usage(42)
+
+        self.assertIn("No tracked turns in this window yet.", sent_html[0])
+        self.assertIn("since last reset; new cycle not active yet", sent_html[0])
+        # /usage right after reset still displays 24h spend + cycle $0.00
+        self.assertIn("Bridge spend:</b> 24h $0.050 · cycle $0.00", sent_html[1])
+        cached_after_proj = self.bridge.store.get_weekly_quota_reset()
+        assert cached_after_proj is not None
+        self.assertEqual(cached_after_proj["reset_iso"], expired_iso)
+
+        # 2. Expired cache + /usage raises -> projects forward with stale fallback notice
+        sent_html.clear()
+        with (
+            mock.patch.object(
+                self.bridge.runner,
+                "get_usage",
+                new=mock.AsyncMock(side_effect=RuntimeError("offline")),
+            ),
+            mock.patch.object(self.bridge, "_send_html", side_effect=_capture_html),
+            mock.patch("agy_bridge.telegram.commands.send_message_safe", new=mock.AsyncMock(return_value=None)),
+        ):
+            await self.bridge._cmd_cost(42, "cycle")
+        self.assertIn("estimated from cached reset; /usage unavailable", sent_html[0])
+        self.assertIn("No tracked turns in this window yet.", sent_html[0])
+
+        # 3. Expired cache + /usage returns new future reset -> updates cache and uses new cycle
+        new_future_ts = now_ts + 5 * 86400
+        new_future_iso = datetime.fromtimestamp(new_future_ts, tz=timezone.utc).strftime(
+            "%Y-%m-%dT%H:%M:%SZ"
+        )
+        sent_html.clear()
+        with (
+            mock.patch.object(
+                self.bridge.runner,
+                "get_usage",
+                new=mock.AsyncMock(
+                    return_value={
+                        "groups": [
+                            {"name": "Gemini Models", "five_hour_pct": 95.0, "weekly_pct": 99.0, "weekly_reset": new_future_iso}
+                        ]
+                    }
+                ),
+            ),
+            mock.patch.object(self.bridge, "_send_html", side_effect=_capture_html),
+            mock.patch("agy_bridge.telegram.commands.send_message_safe", new=mock.AsyncMock(return_value=None)),
+        ):
+            await self.bridge._cmd_cost(42, "")
+        cached_updated = self.bridge.store.get_weekly_quota_reset()
+        assert cached_updated is not None
+        self.assertEqual(cached_updated["reset_iso"], new_future_iso)
+        self.assertIn("$0.050 (1 turn", sent_html[0])
+        self.assertNotIn("since last reset", sent_html[0])
+        self.assertNotIn("estimated from cached reset", sent_html[0])
+
+        # 4. No cache + /usage returns weekly_reset=None -> warning suggesting /cost 7d or /cost 24h
+        self.bridge.store.delete_meta("weekly_quota_reset")
+        sent_html.clear()
+        with (
+            mock.patch.object(
+                self.bridge.runner,
+                "get_usage",
+                new=mock.AsyncMock(
+                    return_value={
+                        "groups": [
+                            {"name": "Gemini Models", "five_hour_pct": 100.0, "weekly_pct": 100.0, "weekly_reset": None}
+                        ]
+                    }
+                ),
+            ),
+            mock.patch.object(self.bridge, "_send_html", side_effect=_capture_html),
+            mock.patch("agy_bridge.telegram.commands.send_message_safe", new=mock.AsyncMock(return_value=None)),
+        ):
+            await self.bridge._cmd_cost(42, "")
+        self.assertIn("⚠️", sent_html[0])
+        self.assertIn("Try <code>/cost 7d</code> or <code>/cost 24h</code> instead.", sent_html[0])
+
+        # 5. No cache + /usage raises -> warning suggesting /cost 7d or /cost 24h
+        sent_html.clear()
+        with (
+            mock.patch.object(
+                self.bridge.runner,
+                "get_usage",
+                new=mock.AsyncMock(side_effect=RuntimeError("boom")),
+            ),
+            mock.patch.object(self.bridge, "_send_html", side_effect=_capture_html),
+            mock.patch("agy_bridge.telegram.commands.send_message_safe", new=mock.AsyncMock(return_value=None)),
+        ):
+            await self.bridge._cmd_cost(42, "cycle")
+        self.assertIn("⚠️ Failed to query agy /usage for weekly reset: boom", sent_html[0])
+        self.assertIn("Try <code>/cost 7d</code> or <code>/cost 24h</code> instead.", sent_html[0])
 
     async def test_quota_hold_defaults_auto_resume_and_respects_manual_disarm_and_cap(self) -> None:
         from agy_bridge.agy.runner import AgyTurnResult

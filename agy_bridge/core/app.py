@@ -67,10 +67,14 @@ from agy_bridge.core.workspace import (
 from agy_bridge.telegram.commands import BOT_COMMANDS, BridgeCommandsMixin
 from agy_bridge.telegram.context import TelegramContextMixin
 from agy_bridge.telegram.formatters import (
+    WeeklyQuotaCycle,
+    build_weekly_quota_cycle,
     extract_inline_runtime_error,
+    extract_weekly_reset_from_usage,
     format_pending_reactions_context,
     format_reboot_notice_html,
     format_turn_error_markdown,
+    project_weekly_quota_cycle,
     read_boot_id,
     read_git_rev,
     read_uptime_str,
@@ -342,6 +346,38 @@ class AgyBridge(
         if state and state.turn_busy:
             state.ipc_msg_ids_this_turn.append(int(message_id))
 
+    def _record_weekly_reset_from_usage(
+        self, usage: dict[str, Any], *, now_ts: float | None = None
+    ) -> WeeklyQuotaCycle | None:
+        now = time.time() if now_ts is None else float(now_ts)
+        extracted = extract_weekly_reset_from_usage(
+            usage, self.config.primary_group_name
+        )
+        if extracted is None:
+            return None
+        group_name, reset_ts, reset_iso = extracted
+        if reset_ts > now:
+            self.store.set_weekly_quota_reset(
+                group=group_name,
+                reset_ts=reset_ts,
+                reset_iso=reset_iso,
+                observed_at=now,
+            )
+            return build_weekly_quota_cycle(group_name, reset_ts, reset_iso)
+        # Server returned an already-elapsed reset timestamp (e.g. right at 100% after reset).
+        # Save as anchor only if we don't already have a newer cached reset.
+        cached = self.store.get_weekly_quota_reset()
+        if cached is None or reset_ts > float(cached["reset_ts"]):
+            self.store.set_weekly_quota_reset(
+                group=group_name,
+                reset_ts=reset_ts,
+                reset_iso=reset_iso,
+                observed_at=now,
+            )
+        return project_weekly_quota_cycle(
+            group_name, reset_ts, now_ts=now, stale_fallback=False
+        )
+
     async def _select_default_model(self) -> tuple[dict[str, Any], str | None]:
         try:
             usage = await self.runner.get_usage()
@@ -351,6 +387,7 @@ class AgyBridge(
                 format_exception_text(exc),
             )
             return self.config.preset_spec(self.config.default_preset), None
+        self._record_weekly_reset_from_usage(usage)
         return select_default_model_from_usage(self.config, usage)
 
     async def _ensure_topic_model(

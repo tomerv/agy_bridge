@@ -816,6 +816,50 @@ class StoreTest(unittest.TestCase):
             finally:
                 store.close()
 
+    def test_weekly_quota_reset_persistence_and_validation(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            db_path = Path(td) / "sessions.db"
+            store = SessionStore(db_path)
+            try:
+                self.assertIsNone(store.get_weekly_quota_reset())
+                store.set_weekly_quota_reset(
+                    group="Gemini Models",
+                    reset_ts=1798956842.0,
+                    reset_iso="2027-01-03T06:14:02Z",
+                    observed_at=1798780000.0,
+                )
+                got = store.get_weekly_quota_reset()
+                self.assertEqual(
+                    got,
+                    {
+                        "group": "Gemini Models",
+                        "reset_ts": 1798956842.0,
+                        "reset_iso": "2027-01-03T06:14:02Z",
+                        "observed_at": 1798780000.0,
+                    },
+                )
+            finally:
+                store.close()
+
+            store = SessionStore(db_path)
+            try:
+                reopened = store.get_weekly_quota_reset()
+                assert reopened is not None
+                self.assertEqual(reopened["reset_iso"], "2027-01-03T06:14:02Z")
+
+                for bad in (
+                    "not-json",
+                    "[]",
+                    '{"group": "", "reset_ts": 100, "reset_iso": "2027-01-03T06:14:02Z"}',
+                    '{"group": "Gemini Models", "reset_ts": true, "reset_iso": "2027-01-03T06:14:02Z"}',
+                    '{"group": "Gemini Models", "reset_ts": 0, "reset_iso": "2027-01-03T06:14:02Z"}',
+                    '{"group": "Gemini Models", "reset_ts": 100, "reset_iso": " "}',
+                ):
+                    store.set_meta("weekly_quota_reset", bad)
+                    self.assertIsNone(store.get_weekly_quota_reset(), f"Expected None for {bad!r}")
+            finally:
+                store.close()
+
 
 if __name__ == "__main__":
     unittest.main()

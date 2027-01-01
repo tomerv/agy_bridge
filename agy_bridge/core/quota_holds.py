@@ -292,6 +292,7 @@ class QuotaHoldMixin:
             delay = wait_s if wait_s is not None else QUOTA_DEFAULT_WAIT_SECONDS
             return reason, time.time() + delay + self._quota_buffer_seconds
 
+        self._record_weekly_reset_from_usage(usage)
         depleted = find_depleted_quota(usage, model_spec)
         if depleted is None:
             return None
@@ -429,6 +430,7 @@ class QuotaHoldMixin:
             if self._stop_event.is_set():
                 return False
             if usage is not None:
+                self._record_weekly_reset_from_usage(usage)
                 depleted = find_depleted_quota(usage, model_spec)
                 cur_retry = int(hold.get("retry_count") or 0)
                 if depleted is not None and cur_retry < MAX_AUTO_RESUME_ATTEMPTS:

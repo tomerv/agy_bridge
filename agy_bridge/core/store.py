@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import secrets
 import sqlite3
 import threading
@@ -25,6 +26,7 @@ MAX_MESSAGES_PER_TOPIC = 5000
 MAX_FULL_TEXT_CHARS = 4096
 MAX_PENDING_REACTIONS_PER_TOPIC = 25
 _SQL_IN_CHUNK_SIZE = 500
+_META_WEEKLY_QUOTA_RESET = "weekly_quota_reset"
 
 
 def _normalize_positive_ids(message_ids: Sequence[int]) -> list[int]:
@@ -427,6 +429,65 @@ class SessionStore:
         with self._lock:
             self._conn.execute("DELETE FROM meta WHERE key = ?", (key,))
             self._conn.commit()
+
+    def get_weekly_quota_reset(self) -> dict[str, Any] | None:
+        """Return cached weekly quota reset metadata, or None if missing/invalid."""
+        raw = self.get_meta(_META_WEEKLY_QUOTA_RESET)
+        if not raw:
+            return None
+        try:
+            data = json.loads(raw)
+        except (ValueError, TypeError):
+            return None
+        if not isinstance(data, dict):
+            return None
+        group = data.get("group")
+        reset_iso = data.get("reset_iso")
+        reset_ts = data.get("reset_ts")
+        if not isinstance(group, str) or not group.strip():
+            return None
+        if not isinstance(reset_iso, str) or not reset_iso.strip():
+            return None
+        if (
+            isinstance(reset_ts, bool)
+            or not isinstance(reset_ts, (int, float))
+            or not math.isfinite(float(reset_ts))
+            or float(reset_ts) <= 0.0
+        ):
+            return None
+        observed_at = data.get("observed_at")
+        obs_val = (
+            float(observed_at)
+            if (
+                not isinstance(observed_at, bool)
+                and isinstance(observed_at, (int, float))
+                and math.isfinite(float(observed_at))
+            )
+            else None
+        )
+        return {
+            "group": group.strip(),
+            "reset_ts": float(reset_ts),
+            "reset_iso": reset_iso.strip(),
+            "observed_at": obs_val,
+        }
+
+    def set_weekly_quota_reset(
+        self,
+        *,
+        group: str,
+        reset_ts: float,
+        reset_iso: str,
+        observed_at: float | None = None,
+    ) -> None:
+        """Persist observed weekly quota reset metadata in SQLite `meta`."""
+        payload = {
+            "group": str(group).strip(),
+            "reset_ts": float(reset_ts),
+            "reset_iso": str(reset_iso).strip(),
+            "observed_at": float(time.time() if observed_at is None else observed_at),
+        }
+        self.set_meta(_META_WEEKLY_QUOTA_RESET, json.dumps(payload))
 
     def register_file_token(self, thread_id: int, rel_path: str) -> str:
         token = secrets.token_hex(4)

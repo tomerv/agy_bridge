@@ -279,6 +279,138 @@ def format_reset_time(
     return dt.strftime("%b %d %H:%M UTC")
 
 
+WEEKLY_QUOTA_INTERVAL_SECONDS = 7 * 86400
+
+
+@dataclass(frozen=True)
+class WeeklyQuotaCycle:
+    """Resolved ongoing 7-day quota interval `[start_ts, reset_ts]`."""
+
+    group_name: str
+    start_ts: float
+    reset_ts: float
+    reset_iso: str
+    projected: bool = False
+    stale_fallback: bool = False
+
+
+def extract_weekly_reset_from_usage(
+    usage: dict[str, Any], primary_group_name: str
+) -> tuple[str, float, str] | None:
+    """Extract `(group_name, reset_ts, reset_iso)` for the primary quota group."""
+    groups = [g for g in (usage.get("groups") or []) if isinstance(g, dict)]
+    if not groups:
+        return None
+
+    primary_cf = primary_group_name.strip().casefold()
+    for grp in groups:
+        if str(grp.get("name") or "").strip().casefold() == primary_cf:
+            if grp.get("weekly_disabled"):
+                return None
+            raw_reset = grp.get("weekly_reset")
+            dt = _parse_iso_utc(str(raw_reset) if raw_reset else None)
+            if dt is not None and dt.year > 1970:
+                return (
+                    str(grp.get("name") or primary_group_name),
+                    dt.timestamp(),
+                    str(raw_reset),
+                )
+            return None
+
+    for grp in groups:
+        if grp.get("weekly_disabled"):
+            continue
+        raw_reset = grp.get("weekly_reset")
+        dt = _parse_iso_utc(str(raw_reset) if raw_reset else None)
+        if dt is not None and dt.year > 1970:
+            return (
+                str(grp.get("name") or "Unknown"),
+                dt.timestamp(),
+                str(raw_reset),
+            )
+    return None
+
+
+def build_weekly_quota_cycle(
+    group_name: str,
+    reset_ts: float,
+    reset_iso: str,
+    *,
+    projected: bool = False,
+    stale_fallback: bool = False,
+) -> WeeklyQuotaCycle:
+    """Build a 7-day quota cycle ending at `reset_ts`."""
+    r_ts = float(reset_ts)
+    return WeeklyQuotaCycle(
+        group_name=group_name,
+        start_ts=r_ts - WEEKLY_QUOTA_INTERVAL_SECONDS,
+        reset_ts=r_ts,
+        reset_iso=reset_iso,
+        projected=projected,
+        stale_fallback=stale_fallback,
+    )
+
+
+def project_weekly_quota_cycle(
+    group_name: str,
+    last_reset_ts: float,
+    *,
+    now_ts: float,
+    stale_fallback: bool = False,
+) -> WeeklyQuotaCycle:
+    """Project forward from a past reset anchor in 7-day steps so `start <= now < reset`."""
+    anchor = float(last_reset_ts)
+    elapsed = max(0.0, float(now_ts) - anchor)
+    periods = int(elapsed // WEEKLY_QUOTA_INTERVAL_SECONDS)
+    start_ts = anchor + periods * WEEKLY_QUOTA_INTERVAL_SECONDS
+    next_reset_ts = start_ts + WEEKLY_QUOTA_INTERVAL_SECONDS
+    next_reset_iso = datetime.fromtimestamp(next_reset_ts, tz=timezone.utc).strftime(
+        "%Y-%m-%dT%H:%M:%SZ"
+    )
+    return WeeklyQuotaCycle(
+        group_name=group_name,
+        start_ts=start_ts,
+        reset_ts=next_reset_ts,
+        reset_iso=next_reset_iso,
+        projected=True,
+        stale_fallback=stale_fallback,
+    )
+
+
+def format_weekly_cycle_subtitle(
+    cycle: WeeklyQuotaCycle, *, now: datetime | None = None
+) -> str:
+    """Render a concise subtitle describing the ongoing 7-day quota interval."""
+    ref = now if now is not None else datetime.now().astimezone()
+    tz = ref.tzinfo or timezone.utc
+    start_dt = datetime.fromtimestamp(cycle.start_ts, tz=tz)
+    reset_dt = datetime.fromtimestamp(cycle.reset_ts, tz=tz)
+    start_tz = start_dt.tzname() or ""
+    reset_tz = reset_dt.tzname() or ""
+    if start_tz and start_tz == reset_tz:
+        window_str = (
+            f"{start_dt.strftime('%b %d %H:%M')} – {reset_dt.strftime('%b %d %H:%M')} {start_tz}"
+        )
+    elif start_tz or reset_tz:
+        window_str = (
+            f"{start_dt.strftime('%b %d %H:%M %Z').strip()} – "
+            f"{reset_dt.strftime('%b %d %H:%M %Z').strip()}"
+        )
+    else:
+        window_str = f"{start_dt.strftime('%b %d %H:%M')} – {reset_dt.strftime('%b %d %H:%M')}"
+
+    if cycle.stale_fallback:
+        status_str = "estimated from cached reset; /usage unavailable"
+    elif cycle.projected:
+        status_str = "since last reset; new cycle not active yet"
+    else:
+        rem_s = cycle.reset_ts - ref.timestamp()
+        status_str = (
+            "resets soon" if rem_s <= 0 else f"resets in {format_duration_str(rem_s)}"
+        )
+    return f"{cycle.group_name}: {window_str} ({status_str})"
+
+
 def format_weekly_reset(iso_str: str | None, now: datetime | None = None) -> str:
     """Format weekly reset: relative hours/minutes if < 1 day away, otherwise date+time."""
     if not iso_str:
@@ -677,6 +809,7 @@ def format_cost_html(
     title: str,
     summary: dict[str, Any],
     topic_label: str,
+    subtitle: str | None = None,
     session_summary: dict[str, Any] | None = None,
     last_turn: dict[str, Any] | None = None,
     show_by_topic: bool = True,
@@ -684,6 +817,8 @@ def format_cost_html(
 ) -> str:
     """Render a Telegram HTML report for `/cost` with consistent window scope."""
     lines = [f"<b>💰 Estimated API Cost — {html.escape(title)}</b>"]
+    if subtitle:
+        lines.append(f"<i>{html.escape(subtitle)}</i>")
     turns = int(summary.get("turns") or 0)
     if turns == 0:
         lines.append("\n<i>No tracked turns in this window yet.</i>")
@@ -768,7 +903,7 @@ def format_cost_html(
             )
 
     lines.append(
-        "\n<i>Views: /cost 24h · /cost 7d · /cost 30d · /cost topic · /cost all</i>\n"
+        "\n<i>Views: /cost cycle · /cost 24h · /cost 7d · /cost 30d · /cost topic · /cost all</i>\n"
         "<i>Tip: reply /cost to any message for that turn's cost</i>"
     )
     return "\n".join(lines)
