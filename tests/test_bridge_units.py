@@ -2854,6 +2854,157 @@ class DeliverFinalMessageTest(unittest.IsolatedAsyncioTestCase):
             state.worker_task.cancel()
             await asyncio.gather(state.worker_task, return_exceptions=True)
 
+    async def test_cmd_context_status_line_and_compact_context_persistence(self) -> None:
+        from agy_bridge.agy.runner import AgyTurnResult
+        from agy_bridge.telegram.commands import BOT_COMMANDS
+        from agy_bridge.telegram.formatters import AcpStatusInfo
+
+        self.assertIn("context", [c.command for c in BOT_COMMANDS])
+        self.assertTrue(callable(getattr(self.bridge, "_on_cmd_context", None)))
+
+        root = Path(self.tmp.name)
+        self.bridge.runner.brain_dir = root / "brain"
+        self.bridge.runner.settings_path = root / "settings.json"
+
+        ws = self.bridge._ensure_topic_provisioned(42, label="CtxTopic")
+        (ws / "AGENTS.md").write_text("r" * 4000, encoding="utf-8")
+        (ws / "MEMORY.md").write_text("m" * 800, encoding="utf-8")
+        self.bridge.store.set_topic_model(
+            42,
+            {"model": "gemini-pro-orchestrator-neon", "label": "Orchestrator (Neon)"},
+        )
+        sent_html: list[str] = []
+
+        async def _capture_html(tid: int, body: str, **kwargs: object) -> None:
+            sent_html.append(body)
+
+        # Empty topic /context
+        with mock.patch.object(self.bridge, "_send_html", side_effect=_capture_html):
+            await self.bridge._cmd_context(42)
+        self.assertIn("No active conversation in this topic yet.", sent_html[-1])
+
+        # Normal turn persists context_used and context_size
+        cid = "conv-ctx-42"
+        tfull = self.bridge.runner.brain_dir / cid / ".system_generated" / "logs" / "transcript_full.jsonl"
+        tfull.parent.mkdir(parents=True, exist_ok=True)
+        tfull.write_text(
+            "\n".join(
+                json.dumps(r)
+                for r in (
+                    {"step_index": 1, "type": "USER_INPUT", "content": "hello world"},
+                    {
+                        "step_index": 2,
+                        "type": "PLANNER_RESPONSE",
+                        "model": "gemini-pro-orchestrator-neon",
+                        "input_tokens": 20_000,
+                        "cache_read_tokens": 10_000,
+                        "output_tokens": 500,
+                        "content": "Hi!",
+                        "tool_calls": [{"name": "run_command", "args": {"cmd": "ls"}}],
+                    },
+                    {"step_index": 3, "type": "GENERIC", "content": "file1 file2"},
+                )
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        tshort = tfull.parent / "transcript.jsonl"
+        tshort.write_text(tfull.read_text(encoding="utf-8"), encoding="utf-8")
+
+        self.bridge.store.set_conversation_id(42, cid)
+        normal_res = AgyTurnResult(
+            conversation_id=cid,
+            final_text="done",
+            status="SUCCESS",
+            duration_seconds=1.5,
+            total_tokens=30_500,
+            error=None,
+            cancelled=False,
+            exit_code=0,
+            model="gemini-pro-orchestrator-neon",
+            context_used=30_500,
+            context_size=1_048_576,
+        )
+        state = self.bridge._get_topic_state(42)
+        with (
+            mock.patch.object(self.bridge.runner, "run_turn", new=mock.AsyncMock(return_value=normal_res)),
+            mock.patch.object(self.bridge, "_deliver_final_message", new=mock.AsyncMock()),
+            mock.patch.object(self.bridge, "_check_quota_exceeded", new=mock.AsyncMock(return_value=None)),
+            mock.patch("agy_bridge.core.app._TurnStatusUpdater.on_progress", new=mock.AsyncMock()),
+            mock.patch("agy_bridge.core.app._TurnStatusUpdater.stop", new=mock.AsyncMock()),
+            mock.patch.object(self.bridge, "_send_html", side_effect=_capture_html),
+            mock.patch.object(self.bridge.runner, "get_cached_agy_version", new=mock.AsyncMock(return_value="1.6.7")),
+            mock.patch.object(self.bridge.runner, "get_acp_status", return_value=AcpStatusInfo(enabled=True, running=False)),
+        ):
+            await self.bridge._execute_agy_turn(
+                state,
+                "hello",
+                "🧠 Thinking...",
+                "(empty)",
+                False,
+                steered=False,
+                turn_kind="prompt",
+            )
+            row = self.bridge.store.get_topic(42)
+            assert row is not None
+            self.assertEqual(row["context_used"], 30_500)
+            self.assertEqual(row["context_size"], 1_048_576)
+
+            await self.bridge._cmd_status(42)
+            self.assertIn("<b>Context:</b> <code>░░░░░░░░</code> 30.5K / 1.05M (3%)", sent_html[-1])
+
+            await self.bridge._cmd_context(42)
+            self.assertIn("<b>Active:</b> <b>30.5K / 1.05M</b> (2.9%)", sent_html[-1])
+            self.assertIn("<code>#</code>", sent_html[-1])
+            self.assertIn("<code>=</code>", sent_html[-1])
+            self.assertIn("<code>+</code>", sent_html[-1])
+            self.assertIn("<code>.</code>", sent_html[-1])
+            self.assertIn("Total is exact from ACP", sent_html[-1])
+
+            # Bare /compact ending on CHECKPOINT clears stale context_used while preserving size
+            with tshort.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps({"step_index": 4, "type": "CHECKPOINT", "created_at": "2027-01-02T08:00:00Z", "output_tokens": 3_100, "content": "sum"}) + "\n")
+            with tfull.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps({"step_index": 4, "type": "CHECKPOINT", "created_at": "2027-01-02T08:00:00Z", "output_tokens": 3_100, "content": "sum"}) + "\n")
+
+            compact_res = AgyTurnResult(
+                conversation_id=cid,
+                final_text="",
+                status="SUCCESS",
+                duration_seconds=3.0,
+                total_tokens=250_000,
+                error=None,
+                cancelled=False,
+                exit_code=0,
+                model="gemini-pro-orchestrator-neon",
+                context_used=250_000,
+                context_size=1_048_576,
+            )
+            with (
+                mock.patch.object(self.bridge.runner, "run_turn", new=mock.AsyncMock(return_value=compact_res)),
+                mock.patch.object(self.bridge.runner, "clear_session_context") as mock_clear_ctx,
+            ):
+                await self.bridge._execute_agy_turn(
+                    state,
+                    "/compact",
+                    "🗜 Compacting...",
+                    "🗜 Compacted.",
+                    False,
+                    steered=False,
+                    turn_kind="compact",
+                )
+            mock_clear_ctx.assert_called_once_with(cid, keep_size=True)
+            row_after = self.bridge.store.get_topic(42)
+            assert row_after is not None
+            self.assertIsNone(row_after["context_used"])
+            self.assertEqual(row_after["context_size"], 1_048_576)
+
+            await self.bridge._cmd_status(42)
+            self.assertIn("compacted · ~3.1K summary · 1.05M limit", sent_html[-1])
+
+            await self.bridge._cmd_context(42)
+            self.assertIn("compacted — exact count updates on next turn", sent_html[-1])
+
 
 class CollectDiskUsageTest(unittest.TestCase):
     def test_filters_dedupes_sorts_and_handles_errors(self) -> None:
@@ -3110,138 +3261,6 @@ class ModelPricingRefreshTests(unittest.TestCase):
             fb2 = lookup_model_pricing("gemini-helium-low", cache_path=cache)
             assert fb2 is not None
             self.assertEqual(fb2[1]["output"], 7.5)
-
-    async def test_cmd_context_status_line_and_compact_context_persistence(self) -> None:
-        from agy_bridge.agy.runner import AgyTurnResult
-        from agy_bridge.telegram.commands import BOT_COMMANDS
-        from agy_bridge.telegram.formatters import AcpStatusInfo
-
-        self.assertIn("context", [c.command for c in BOT_COMMANDS])
-        self.assertTrue(callable(getattr(self.bridge, "_on_cmd_context", None)))
-
-        ws = self.bridge._ensure_topic_provisioned(42, label="CtxTopic")
-        (ws / "AGENTS.md").write_text("r" * 4000, encoding="utf-8")
-        (ws / "MEMORY.md").write_text("m" * 800, encoding="utf-8")
-        sent_html: list[str] = []
-
-        async def _capture_html(tid: int, body: str, **kwargs: object) -> None:
-            sent_html.append(body)
-
-        # Empty topic /context
-        with mock.patch.object(self.bridge, "_send_html", side_effect=_capture_html):
-            await self.bridge._cmd_context(42)
-        self.assertIn("No active conversation in this topic yet.", sent_html[-1])
-
-        # Normal turn persists context_used and context_size
-        cid = "conv-ctx-42"
-        tfull = self.bridge.runner.brain_dir / cid / ".system_generated" / "logs" / "transcript_full.jsonl"
-        tfull.parent.mkdir(parents=True, exist_ok=True)
-        tfull.write_text(
-            "\n".join(
-                json.dumps(r)
-                for r in (
-                    {"step_index": 1, "type": "USER_INPUT", "content": "hello world"},
-                    {
-                        "step_index": 2,
-                        "type": "PLANNER_RESPONSE",
-                        "model": "gemini-pro-orchestrator-neon",
-                        "input_tokens": 20_000,
-                        "cache_read_tokens": 10_000,
-                        "output_tokens": 500,
-                        "content": "Hi!",
-                        "tool_calls": [{"name": "run_command", "args": {"cmd": "ls"}}],
-                    },
-                    {"step_index": 3, "type": "GENERIC", "content": "file1 file2"},
-                )
-            )
-            + "\n",
-            encoding="utf-8",
-        )
-        tshort = tfull.parent / "transcript.jsonl"
-        tshort.write_text(tfull.read_text(encoding="utf-8"), encoding="utf-8")
-
-        self.bridge.store.set_conversation_id(42, cid)
-        normal_res = AgyTurnResult(
-            conversation_id=cid,
-            final_text="done",
-            status="SUCCESS",
-            duration_seconds=1.5,
-            total_tokens=30_500,
-            error=None,
-            cancelled=False,
-            exit_code=0,
-            model="gemini-pro-orchestrator-neon",
-            context_used=30_500,
-            context_size=1_048_576,
-        )
-        state = self.bridge._get_topic_state(42)
-        with (
-            mock.patch.object(self.bridge.runner, "run_turn", new=mock.AsyncMock(return_value=normal_res)),
-            mock.patch.object(self.bridge, "_deliver_final_message", new=mock.AsyncMock()),
-            mock.patch.object(self.bridge, "_send_html", side_effect=_capture_html),
-            mock.patch.object(self.bridge.runner, "get_cached_agy_version", new=mock.AsyncMock(return_value="1.6.7")),
-            mock.patch.object(self.bridge.runner, "get_acp_status", return_value=AcpStatusInfo(enabled=True, running=False)),
-        ):
-            await self.bridge._execute_agy_turn(
-                state,
-                prompt="hello",
-                turn_kind="prompt",
-                steered=False,
-                dispatch_outbox=False,
-            )
-            row = self.bridge.store.get_topic(42)
-            assert row is not None
-            self.assertEqual(row["context_used"], 30_500)
-            self.assertEqual(row["context_size"], 1_048_576)
-
-            await self.bridge._cmd_status(42)
-            self.assertIn("<b>Context:</b> <code>░░░░░░░░</code> 30.5K / 1.05M (3%)", sent_html[-1])
-
-            await self.bridge._cmd_context(42)
-            self.assertIn("<b>Active:</b> <b>30.5K / 1.05M</b> (2.9%)", sent_html[-1])
-            self.assertIn("Total is exact from ACP", sent_html[-1])
-
-            # Bare /compact ending on CHECKPOINT clears stale context_used while preserving size
-            with tshort.open("a", encoding="utf-8") as fh:
-                fh.write(json.dumps({"step_index": 4, "type": "CHECKPOINT", "created_at": "2027-01-02T08:00:00Z", "output_tokens": 3_100, "content": "sum"}) + "\n")
-            with tfull.open("a", encoding="utf-8") as fh:
-                fh.write(json.dumps({"step_index": 4, "type": "CHECKPOINT", "created_at": "2027-01-02T08:00:00Z", "output_tokens": 3_100, "content": "sum"}) + "\n")
-
-            compact_res = AgyTurnResult(
-                conversation_id=cid,
-                final_text="",
-                status="SUCCESS",
-                duration_seconds=3.0,
-                total_tokens=250_000,
-                error=None,
-                cancelled=False,
-                exit_code=0,
-                model="gemini-pro-orchestrator-neon",
-                context_used=250_000,
-                context_size=1_048_576,
-            )
-            with (
-                mock.patch.object(self.bridge.runner, "run_turn", new=mock.AsyncMock(return_value=compact_res)),
-                mock.patch.object(self.bridge.runner, "clear_session_context") as mock_clear_ctx,
-            ):
-                await self.bridge._execute_agy_turn(
-                    state,
-                    prompt="/compact",
-                    turn_kind="compact",
-                    steered=False,
-                    dispatch_outbox=False,
-                )
-            mock_clear_ctx.assert_called_once_with(cid, keep_size=True)
-            row_after = self.bridge.store.get_topic(42)
-            assert row_after is not None
-            self.assertIsNone(row_after["context_used"])
-            self.assertEqual(row_after["context_size"], 1_048_576)
-
-            await self.bridge._cmd_status(42)
-            self.assertIn("compacted · ~3.1K summary · 1.05M limit", sent_html[-1])
-
-            await self.bridge._cmd_context(42)
-            self.assertIn("compacted — exact count updates on next turn", sent_html[-1])
 
 
 if __name__ == "__main__":
