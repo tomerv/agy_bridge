@@ -94,6 +94,9 @@ class SessionStore:
                 conversation_id TEXT,
                 label TEXT NOT NULL,
                 model_spec TEXT,
+                context_used INTEGER,
+                context_size INTEGER,
+                context_updated_at REAL,
                 created_at REAL NOT NULL,
                 updated_at REAL NOT NULL
             );
@@ -207,7 +210,15 @@ class SessionStore:
             CREATE INDEX IF NOT EXISTS idx_pending_reactions_thread ON pending_reactions (thread_id, updated_at);
             """
         )
-        self._ensure_columns("topics", (("model_spec", "TEXT"),))
+        self._ensure_columns(
+            "topics",
+            (
+                ("model_spec", "TEXT"),
+                ("context_used", "INTEGER"),
+                ("context_size", "INTEGER"),
+                ("context_updated_at", "REAL"),
+            ),
+        )
         self._ensure_columns("quota_holds", (("source_msgs_json", "TEXT"),))
         self._ensure_columns("messages", _MESSAGE_EXTRA_COLUMNS)
         self._conn.execute(
@@ -238,12 +249,18 @@ class SessionStore:
                     model_spec = parsed
             except json.JSONDecodeError:
                 model_spec = None
+        raw_ctx_used = row["context_used"]
+        raw_ctx_size = row["context_size"]
+        raw_ctx_updated = row["context_updated_at"]
         return {
             "thread_id": int(row["thread_id"]),
             "workspace_dir": str(row["workspace_dir"]),
             "conversation_id": row["conversation_id"],
             "label": str(row["label"]),
             "model_spec": model_spec,
+            "context_used": int(raw_ctx_used) if raw_ctx_used is not None else None,
+            "context_size": int(raw_ctx_size) if raw_ctx_size is not None else None,
+            "context_updated_at": float(raw_ctx_updated) if raw_ctx_updated is not None else None,
             "created_at": float(row["created_at"]),
             "updated_at": float(row["updated_at"]),
         }
@@ -319,20 +336,95 @@ class SessionStore:
             )
             self._conn.commit()
 
+    def set_topic_context(
+        self,
+        thread_id: int,
+        *,
+        used: int | None,
+        size: int | None,
+        updated_at: float | None = None,
+        preserve_size: bool = True,
+    ) -> None:
+        clean_used: int | None = None
+        if used is not None:
+            if isinstance(used, bool) or not isinstance(used, int) or used < 0:
+                raise ValueError(f"context_used must be a non-negative int, got {used!r}")
+            clean_used = used
+        clean_size: int | None = None
+        if size is not None:
+            if isinstance(size, bool) or not isinstance(size, int) or size < 0:
+                raise ValueError(f"context_size must be a non-negative int, got {size!r}")
+            clean_size = size if size > 0 else None
+        now = time.time()
+        ctx_ts = float(updated_at) if updated_at is not None else now
+        with self._lock:
+            if preserve_size:
+                self._conn.execute(
+                    """
+                    UPDATE topics
+                    SET context_used = ?,
+                        context_size = COALESCE(?, context_size),
+                        context_updated_at = ?,
+                        updated_at = ?
+                    WHERE thread_id = ?
+                    """,
+                    (clean_used, clean_size, ctx_ts, now, int(thread_id)),
+                )
+            else:
+                self._conn.execute(
+                    """
+                    UPDATE topics
+                    SET context_used = ?,
+                        context_size = ?,
+                        context_updated_at = ?,
+                        updated_at = ?
+                    WHERE thread_id = ?
+                    """,
+                    (clean_used, clean_size, ctx_ts, now, int(thread_id)),
+                )
+            self._conn.commit()
+
     def set_conversation_id(self, thread_id: int, conversation_id: str) -> None:
         now = time.time()
+        tid = int(thread_id)
         with self._lock:
-            self._conn.execute(
-                "UPDATE topics SET conversation_id = ?, updated_at = ? WHERE thread_id = ?",
-                (conversation_id, now, int(thread_id)),
-            )
+            row = self._conn.execute(
+                "SELECT conversation_id FROM topics WHERE thread_id = ?", (tid,)
+            ).fetchone()
+            existing = str(row["conversation_id"]) if row is not None and row["conversation_id"] is not None else None
+            if existing != conversation_id:
+                self._conn.execute(
+                    """
+                    UPDATE topics
+                    SET conversation_id = ?,
+                        context_used = NULL,
+                        context_size = NULL,
+                        context_updated_at = NULL,
+                        updated_at = ?
+                    WHERE thread_id = ?
+                    """,
+                    (conversation_id, now, tid),
+                )
+            else:
+                self._conn.execute(
+                    "UPDATE topics SET conversation_id = ?, updated_at = ? WHERE thread_id = ?",
+                    (conversation_id, now, tid),
+                )
             self._conn.commit()
 
     def clear_conversation_id(self, thread_id: int) -> None:
         now = time.time()
         with self._lock:
             self._conn.execute(
-                "UPDATE topics SET conversation_id = NULL, updated_at = ? WHERE thread_id = ?",
+                """
+                UPDATE topics
+                SET conversation_id = NULL,
+                    context_used = NULL,
+                    context_size = NULL,
+                    context_updated_at = NULL,
+                    updated_at = ?
+                WHERE thread_id = ?
+                """,
                 (now, int(thread_id)),
             )
             self._conn.commit()

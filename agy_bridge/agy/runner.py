@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
+from agy_bridge.agy.context_usage import read_latest_transcript_context
 from agy_bridge.agy.pricing import (
     compute_token_cost,
     extract_token_usage,
@@ -143,6 +144,8 @@ class AgyTurnResult:
     model: str | None = None
     token_usage: dict[str, int | None] | None = None
     cost_usd: dict[str, Any] | None = None
+    context_used: int | None = None
+    context_size: int | None = None
 
 
 @dataclass
@@ -1010,6 +1013,22 @@ class AgyRunner:
             return AcpStatusInfo(enabled=False, running=False)
         return self._acp.status_snapshot()
 
+    def get_session_context(
+        self, conversation_id: str | None
+    ) -> tuple[int | None, int | None, float] | None:
+        """Return live ACP `(used, size, updated_ts)` for `conversation_id`, if cached."""
+        if self._acp is None or not conversation_id:
+            return None
+        return self._acp.get_session_context(conversation_id)
+
+    def clear_session_context(
+        self, conversation_id: str | None, *, keep_size: bool = False
+    ) -> None:
+        """Clear cached live ACP context usage for `conversation_id`."""
+        if self._acp is None or not conversation_id:
+            return
+        self._acp.clear_session_context(conversation_id, keep_size=keep_size)
+
     async def get_agy_version(self, *, timeout: float = 10.0) -> str | None:
         """Return the installed `agy --version` string, or None if unavailable."""
         env = _build_child_env()
@@ -1444,6 +1463,11 @@ class AgyRunner:
             total_tokens=total_tokens,
             fallback_cost_usd=cost_usd,
         )
+        context_used: int | None = None
+        if resolved_conv_id:
+            tail_ctx = read_latest_transcript_context(self.brain_dir, resolved_conv_id)
+            if tail_ctx is not None and not tail_ctx.just_compacted:
+                context_used = tail_ctx.used
 
         final_text = tracker.final_text(fallback=result_text)
 
@@ -1485,6 +1509,8 @@ class AgyRunner:
             model=active_model,
             token_usage=token_usage,
             cost_usd=cost_usd,
+            context_used=context_used,
+            context_size=None,
         )
 
     async def get_usage(self, cwd: Path | None = None, *, timeout: float = 30.0) -> dict[str, Any]:

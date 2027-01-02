@@ -13,6 +13,7 @@ from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
 
+from agy_bridge.agy.context_usage import _parse_nonneg_int
 from agy_bridge.agy.pricing import (
     compute_token_cost,
     extract_token_usage,
@@ -89,6 +90,7 @@ class AcpClient:
         self._pending_rpcs: dict[int, asyncio.Future[Any]] = {}
         self._session_queues: dict[str, asyncio.Queue[tuple[str, Any]]] = {}
         self._sessions: dict[str, dict[str, Any]] = {}
+        self._session_context: dict[str, tuple[int | None, int | None, float]] = {}
         self._stderr_lines: deque[str] = deque(maxlen=40)
         self._reader_task: asyncio.Task[None] | None = None
         self._stderr_task: asyncio.Task[None] | None = None
@@ -129,6 +131,45 @@ class AcpClient:
         except (AttributeError, OSError):
             pass
         return True
+
+    def _record_usage_update(
+        self, sid: str, update: dict[str, Any]
+    ) -> tuple[int | None, int | None]:
+        raw_used = _parse_nonneg_int(update.get("used"))
+        raw_size = _parse_nonneg_int(update.get("size"))
+        if raw_size is not None and raw_size <= 0:
+            raw_size = None
+        prev = self._session_context.get(sid)
+        prev_used = prev[0] if prev is not None else None
+        prev_size = prev[1] if prev is not None else None
+        eff_used = raw_used if raw_used is not None else prev_used
+        eff_size = raw_size if raw_size is not None else prev_size
+        if eff_used is not None or eff_size is not None:
+            self._session_context[sid] = (eff_used, eff_size, time.time())
+        return (eff_used, eff_size)
+
+    def get_session_context(
+        self, session_id: str | None
+    ) -> tuple[int | None, int | None, float] | None:
+        """Return cached live `(used, size, updated_ts)` from ACP `usage_update` events."""
+        if not session_id:
+            return None
+        return self._session_context.get(session_id)
+
+    def clear_session_context(
+        self, session_id: str | None, *, keep_size: bool = False
+    ) -> None:
+        """Clear cached live context usage for `session_id`, optionally keeping `size`."""
+        if not session_id:
+            return
+        if not keep_size:
+            self._session_context.pop(session_id, None)
+            return
+        prev = self._session_context.get(session_id)
+        if prev is not None and prev[1] is not None:
+            self._session_context[session_id] = (None, prev[1], time.time())
+        else:
+            self._session_context.pop(session_id, None)
 
     def status_snapshot(self) -> AcpStatusInfo:
         """Return a synchronous snapshot of the shared `agy acp` process status."""
@@ -424,8 +465,9 @@ class AcpClient:
                         ukind = str(update.get("sessionUpdate") or "")
                         extra: dict[str, Any] = {}
                         if ukind == "usage_update":
-                            extra["used"] = update.get("used")
-                            extra["size"] = update.get("size")
+                            eff_used, eff_size = self._record_usage_update(sid, update)
+                            extra["used"] = update.get("used") if update.get("used") is not None else eff_used
+                            extra["size"] = update.get("size") if update.get("size") is not None else eff_size
                         self._trace_event(
                             "stream_update",
                             sid=sid,
@@ -459,6 +501,7 @@ class AcpClient:
                 self._started_version = None
                 self._started_at = None
                 self._sessions.clear()
+                self._session_context.clear()
                 for fut in list(self._pending_rpcs.values()):
                     if not fut.done():
                         fut.set_exception(err)
@@ -471,6 +514,7 @@ class AcpClient:
         if not session_id:
             return
         existed = self._sessions.pop(session_id, None)
+        self._session_context.pop(session_id, None)
         if existed is None or not self.is_running:
             return
         try:
@@ -766,10 +810,12 @@ class AcpClient:
                 sid_fn=lambda: session_id,
             )
             last_turn_usage: dict[str, Any] | None = None
+            last_context_used: int | None = None
+            last_context_size: int | None = None
             step_usage_seen = False
 
             async def _handle_update(u: dict[str, Any]) -> None:
-                nonlocal last_turn_usage, step_usage_seen
+                nonlocal last_turn_usage, last_context_used, last_context_size, step_usage_seen
                 kind = str(u.get("sessionUpdate") or "")
                 progress_msg: str | None = None
                 if kind == "agent_thought_chunk":
@@ -846,6 +892,11 @@ class AcpClient:
                 else:
                     extra: dict[str, Any] = {}
                     if kind == "usage_update":
+                        eff_used, eff_size = self._record_usage_update(session_id, u)
+                        if eff_used is not None:
+                            last_context_used = eff_used
+                        if eff_size is not None:
+                            last_context_size = eff_size
                         extra["used"] = u.get("used")
                         extra["size"] = u.get("size")
                         meta = u.get("_meta")
@@ -975,6 +1026,8 @@ class AcpClient:
                 token_usage=token_usage,
                 cost_usd=(cost_usd["total_usd"] if cost_usd is not None else None),
                 cost_breakdown=cost_usd,
+                context_used=last_context_used,
+                context_size=last_context_size,
                 final_len=len(final_text),
                 mid_turn_count=tracker.delivered_mid_turn_count,
                 has_questions=bool(tracker.pending_questions),
@@ -995,6 +1048,8 @@ class AcpClient:
                 model=active_model,
                 token_usage=token_usage,
                 cost_usd=cost_usd,
+                context_used=last_context_used,
+                context_size=last_context_size,
             )
         finally:
             self._active_turns = max(0, self._active_turns - 1)

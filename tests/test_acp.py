@@ -942,6 +942,8 @@ for line in sys.stdin:
         self.assertEqual(res.status, "SUCCESS")
         self.assertEqual(res.model, "gemini-helium-low")
         self.assertEqual(res.total_tokens, 2100)
+        self.assertEqual(res.context_used, 2100)
+        self.assertEqual(res.context_size, 1048576)
         self.assertEqual(
             res.token_usage,
             {"input": 2000, "cache_read": 4000, "output": 100, "thinking": 40, "total": 2100},
@@ -955,8 +957,72 @@ for line in sys.stdin:
         done_evs = [e for e in trace_evs if e.get("event") == "prompt_done"]
         self.assertEqual(len(done_evs), 1)
         self.assertEqual(done_evs[0]["model"], "gemini-helium-low")
+        self.assertEqual(done_evs[0]["context_used"], 2100)
+        self.assertEqual(done_evs[0]["context_size"], 1048576)
         self.assertAlmostEqual(done_evs[0]["cost_usd"], expected_usd, places=6)
         self.assertEqual(done_evs[0]["token_usage"]["cache_read"], 4000)
+
+    async def test_acp_session_context_cache_and_clear(self) -> None:
+        script = '''#!/usr/bin/env python3
+import json, sys
+for line in sys.stdin:
+    msg = json.loads(line)
+    mid = msg.get("id")
+    method = msg.get("method")
+    if method == "initialize":
+        res = {"protocolVersion": 1, "agentInfo": {"name": "Fake", "version": "1.6.1"}}
+    elif method == "session/new":
+        res = {"sessionId": "sid-ctx-1", "models": {"currentModelId": "gemini-helium-low"}}
+    elif method == "session/prompt":
+        sys.stdout.write(json.dumps({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "sid-ctx-1",
+                "update": {"sessionUpdate": "usage_update", "used": 12345, "size": 1048576},
+            },
+        }) + "\\n")
+        sys.stdout.write(json.dumps({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "sid-ctx-1",
+                "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "ok"}},
+            },
+        }) + "\\n")
+        sys.stdout.flush()
+        res = {"stopReason": "end_turn"}
+    elif method == "session/close":
+        res = {}
+    else:
+        res = {}
+    sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": mid, "result": res}) + "\\n")
+    sys.stdout.flush()
+'''
+        fake_ctx_bin = self.root / "fake-acp-ctx"
+        fake_ctx_bin.write_text(script, encoding="utf-8")
+        fake_ctx_bin.chmod(0o755)
+        client = AcpClient(agy_bin=str(fake_ctx_bin), sock_path=self.sock_path)
+        try:
+            res = await client.run_turn("ctx", self.ws1, 1)
+            self.assertEqual(res.context_used, 12345)
+            self.assertEqual(res.context_size, 1048576)
+
+            cached = client.get_session_context("sid-ctx-1")
+            assert cached is not None
+            self.assertEqual(cached[0], 12345)
+            self.assertEqual(cached[1], 1048576)
+
+            client.clear_session_context("sid-ctx-1", keep_size=True)
+            cleared = client.get_session_context("sid-ctx-1")
+            assert cleared is not None
+            self.assertIsNone(cleared[0])
+            self.assertEqual(cleared[1], 1048576)
+
+            await client.close_session("sid-ctx-1")
+            self.assertIsNone(client.get_session_context("sid-ctx-1"))
+        finally:
+            await client.stop()
 
     async def test_acp_run_turn_uses_transcript_per_model_cost(self) -> None:
         from unittest import mock

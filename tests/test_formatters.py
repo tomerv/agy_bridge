@@ -1054,6 +1054,196 @@ class FormattersAndModelsTest(unittest.TestCase):
             "Gemini Models: Jan 10 06:14 – Jan 17 06:14 UTC (estimated from cached reset; /usage unavailable)",
         )
 
+    def test_format_status_context_grid_and_context_html(self) -> None:
+        from agy_bridge.agy.context_usage import (
+            ContextBreakdown,
+            ContextStatusInfo,
+            TrackedContextFile,
+        )
+        from agy_bridge.telegram.formatters import (
+            format_context_html,
+            render_context_grid,
+        )
+
+        # /status context line variations
+        s_norm = format_status_html(
+            label="General",
+            uptime="1h",
+            cpu_pct=5.0,
+            load_str="0.1, 0.1, 0.1",
+            mem_used_gib=1.0,
+            mem_total_gib=8.0,
+            mem_pct=12.5,
+            busy_seconds=12,
+            queue_depth=0,
+            active_topics=1,
+            model_label="Orchestrator (Neon)",
+            workspace="/tmp/ws",
+            conv_id="abcdef12-3456",
+            context_status=ContextStatusInfo(used=107_285, size=1_048_576, turn_busy=True),
+        )
+        self.assertIn("<b>Context:</b> <code>▓░░░░░░░</code> 107K / 1.05M (10%) · live", s_norm)
+
+        s_cp = format_status_html(
+            label="General",
+            uptime="1h",
+            cpu_pct=5.0,
+            load_str="0.1, 0.1, 0.1",
+            mem_used_gib=1.0,
+            mem_total_gib=8.0,
+            mem_pct=12.5,
+            busy_seconds=None,
+            queue_depth=0,
+            active_topics=0,
+            model_label="Orchestrator (Neon)",
+            workspace="/tmp/ws",
+            conv_id="abcdef12-3456",
+            context_status=ContextStatusInfo(
+                used=None,
+                size=1_048_576,
+                size_estimated=True,
+                just_compacted=True,
+                checkpoint_tokens=4_200,
+            ),
+        )
+        self.assertIn("<b>Context:</b> <code>░░░░░░░░</code> compacted · ~4.2K summary · ~1.05M limit", s_cp)
+
+        many_arts = tuple(
+            TrackedContextFile(f"art_{i}.png", f"/tmp/art_{i}.png", 4000, 1000, "artifact")
+            for i in range(8)
+        )
+        bd = ContextBreakdown(
+            conversation_id="abcdef12-3456-7890",
+            model="gemini-pro-orchestrator-neon",
+            used=120_000,
+            size=1_048_576,
+            size_estimated=False,
+            auto_compact_ceiling=524_288,
+            just_compacted=False,
+            turn_busy=False,
+            used_source="acp_live",
+            free=928_576,
+            system_and_tools_tokens=15_000,
+            rules_tokens=4_300,
+            checkpoint_buffer_tokens=4_200,
+            user_messages_tokens=1_500,
+            user_messages_count=2,
+            agent_responses_tokens=15_000,
+            agent_responses_count=12,
+            tool_calls_tokens=79_000,
+            tool_calls_count=30,
+            system_messages_tokens=1_000,
+            system_messages_count=1,
+            has_transcript_breakdown=True,
+            checkpoint_count=3,
+            last_checkpoint_at="2027-01-02T07:47:24Z",
+            last_checkpoint_summary_tokens=4_200,
+            steps_since_checkpoint=45,
+            rule_files=(TrackedContextFile("AGENTS.md", "/tmp/AGENTS.md", 17200, 4300, "rule"),),
+            workspace_files=(TrackedContextFile("MEMORY.md", "/tmp/MEMORY.md", 8000, 2000, "memory"),),
+            artifact_files=many_arts,
+            skills_count=6,
+            mcp_servers=("docs",),
+        )
+        grid = render_context_grid(bd)
+        grid_lines = grid.splitlines()
+        self.assertEqual(len(grid_lines), 4)
+        self.assertTrue(all(len(line) == 25 for line in grid_lines))
+        self.assertEqual(len(grid.replace("\n", "")), 100)
+        self.assertGreaterEqual(sum(1 for ch in grid if ch in "█▓▒"), 1)
+
+        rendered = format_context_html(
+            bd,
+            label="General <dev>",
+            model_label="Orchestrator (Neon)",
+            session_billed_tokens=2_500_000,
+            now=datetime(2027, 1, 2, 10, 0, tzinfo=timezone.utc),
+        )
+        self.assertIn("<b>🧠 Context — General &lt;dev&gt;</b>", rendered)
+        self.assertIn("<b>Active:</b> <b>120K / 1.05M</b> (11.4%) · <i>929K free</i>", rendered)
+        self.assertIn("Auto-compacts around ~524K (23% of ceiling)", rendered)
+        self.assertIn("3 compactions · last Jan 02 07:47 · ~4.2K summary · 2 msgs / 45 steps since", rendered)
+        self.assertIn("(+2 more)", rendered)
+        self.assertIn("Session cumulative billed: 2.50M tok", rendered)
+        self.assertIn("Total is exact from ACP", rendered)
+
+        bd_cp = ContextBreakdown(
+            conversation_id="abcdef12",
+            model=None,
+            used=None,
+            size=1_048_576,
+            size_estimated=True,
+            auto_compact_ceiling=524_288,
+            just_compacted=True,
+            turn_busy=False,
+            used_source="compacted",
+            free=None,
+            system_and_tools_tokens=0,
+            rules_tokens=4_300,
+            checkpoint_buffer_tokens=4_200,
+            user_messages_tokens=0,
+            user_messages_count=0,
+            agent_responses_tokens=0,
+            agent_responses_count=0,
+            tool_calls_tokens=0,
+            tool_calls_count=0,
+            system_messages_tokens=0,
+            system_messages_count=0,
+            has_transcript_breakdown=False,
+            checkpoint_count=1,
+            last_checkpoint_at="2027-01-02T07:47:24Z",
+            last_checkpoint_summary_tokens=4_200,
+            steps_since_checkpoint=0,
+            rule_files=(),
+            workspace_files=(),
+            artifact_files=(),
+            skills_count=0,
+            mcp_servers=(),
+        )
+        cp_grid = render_context_grid(bd_cp)
+        self.assertEqual(cp_grid.replace("\n", ""), "░" * 100)
+        cp_html = format_context_html(bd_cp, label="General", model_label="Orchestrator (Neon)")
+        self.assertIn("compacted — exact count updates on next turn", cp_html)
+        self.assertIn("0 turns since", cp_html)
+
+        bd_empty = ContextBreakdown(
+            conversation_id=None,
+            model=None,
+            used=None,
+            size=1_048_576,
+            size_estimated=True,
+            auto_compact_ceiling=524_288,
+            just_compacted=False,
+            turn_busy=False,
+            used_source="none",
+            free=1_048_576,
+            system_and_tools_tokens=0,
+            rules_tokens=1_000,
+            checkpoint_buffer_tokens=0,
+            user_messages_tokens=0,
+            user_messages_count=0,
+            agent_responses_tokens=0,
+            agent_responses_count=0,
+            tool_calls_tokens=0,
+            tool_calls_count=0,
+            system_messages_tokens=0,
+            system_messages_count=0,
+            has_transcript_breakdown=False,
+            checkpoint_count=0,
+            last_checkpoint_at=None,
+            last_checkpoint_summary_tokens=None,
+            steps_since_checkpoint=0,
+            rule_files=(TrackedContextFile("AGENTS.md", "/tmp/AGENTS.md", 4000, 1000, "rule"),),
+            workspace_files=(),
+            artifact_files=(),
+            skills_count=1,
+            mcp_servers=(),
+        )
+        empty_html = format_context_html(bd_empty, label="NewTopic", model_label="Gemini Neon")
+        self.assertIn("No active conversation in this topic yet.", empty_html)
+        self.assertIn("<b>Window limit:</b> ~1.05M", empty_html)
+        self.assertIn("<b>Rules:</b>", empty_html)
+
 
 if __name__ == "__main__":
     unittest.main()

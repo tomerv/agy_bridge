@@ -860,6 +860,82 @@ class StoreTest(unittest.TestCase):
             finally:
                 store.close()
 
+    def test_topic_context_persistence_migration_and_clearing(self) -> None:
+        import sqlite3
+
+        with tempfile.TemporaryDirectory() as td:
+            db_path = Path(td) / "legacy.db"
+            conn = sqlite3.connect(str(db_path))
+            conn.execute(
+                """
+                CREATE TABLE topics (
+                    thread_id INTEGER PRIMARY KEY,
+                    workspace_dir TEXT NOT NULL,
+                    conversation_id TEXT,
+                    label TEXT NOT NULL,
+                    model_spec TEXT,
+                    created_at REAL NOT NULL,
+                    updated_at REAL NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                "INSERT INTO topics VALUES (7, '/tmp/ws7', 'conv-a', 'Dev', NULL, 1.0, 1.0)"
+            )
+            conn.commit()
+            conn.close()
+
+            store = SessionStore(db_path)
+            try:
+                t = store.get_topic(7)
+                assert t is not None
+                self.assertIsNone(t["context_used"])
+                self.assertIsNone(t["context_size"])
+                self.assertIsNone(t["context_updated_at"])
+
+                store.set_topic_context(7, used=52_000, size=1_048_576, updated_at=123.5)
+                t = store.get_topic(7)
+                assert t is not None
+                self.assertEqual(t["context_used"], 52_000)
+                self.assertEqual(t["context_size"], 1_048_576)
+                self.assertEqual(t["context_updated_at"], 123.5)
+
+                # preserve_size=True clears used without wiping size
+                store.set_topic_context(7, used=None, size=None, updated_at=130.0, preserve_size=True)
+                t = store.get_topic(7)
+                assert t is not None
+                self.assertIsNone(t["context_used"])
+                self.assertEqual(t["context_size"], 1_048_576)
+
+                # Same conversation_id keeps context; switching clears it
+                store.set_topic_context(7, used=80_000, size=1_048_576, updated_at=140.0)
+                store.set_conversation_id(7, "conv-a")
+                self.assertEqual(store.get_topic(7)["context_used"], 80_000)  # type: ignore[index]
+
+                store.set_conversation_id(7, "conv-b")
+                t = store.get_topic(7)
+                assert t is not None
+                self.assertIsNone(t["context_used"])
+                self.assertIsNone(t["context_size"])
+                self.assertIsNone(t["context_updated_at"])
+
+                # clear_conversation_id also resets context
+                store.set_topic_context(7, used=12_345, size=200_000, updated_at=150.0)
+                store.clear_conversation_id(7)
+                t = store.get_topic(7)
+                assert t is not None
+                self.assertIsNone(t["conversation_id"])
+                self.assertIsNone(t["context_used"])
+                self.assertIsNone(t["context_size"])
+                self.assertIsNone(t["context_updated_at"])
+
+                with self.assertRaises(ValueError):
+                    store.set_topic_context(7, used=-1, size=100)
+                with self.assertRaises(ValueError):
+                    store.set_topic_context(7, used=True, size=100)  # type: ignore[arg-type]
+            finally:
+                store.close()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -10,6 +10,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from agy_bridge.agy.context_usage import (
+    ContextBreakdown,
+    ContextStatusInfo,
+    _allocate_proportional,
+)
 from agy_bridge.core.config import BridgeConfig
 from agy_bridge.core.store import (
     SENDER_BOT,
@@ -472,6 +477,305 @@ def _format_acp_status_line(
     return " · ".join(details)
 
 
+def _format_context_status_line(ctx: ContextStatusInfo) -> str | None:
+    if ctx.just_compacted:
+        details = ["compacted"]
+        if ctx.checkpoint_tokens is not None and ctx.checkpoint_tokens > 0:
+            details.append(f"~{format_tokens_short(ctx.checkpoint_tokens)} summary")
+        if ctx.size is not None and ctx.size > 0:
+            prefix = "~" if ctx.size_estimated else ""
+            details.append(f"{prefix}{format_tokens_short(ctx.size)} limit")
+        return f"<code>{progress_bar(0.0, width=8)}</code> {' · '.join(details)}"
+    if ctx.used is not None and ctx.size is not None and ctx.size > 0:
+        pct = (ctx.used / ctx.size) * 100.0
+        size_prefix = "~" if ctx.size_estimated else ""
+        live_suffix = " · live" if ctx.turn_busy else ""
+        return (
+            f"<code>{progress_bar(pct, width=8)}</code> "
+            f"{format_tokens_short(ctx.used)} / {size_prefix}{format_tokens_short(ctx.size)} "
+            f"({pct:.0f}%){live_suffix}"
+        )
+    if ctx.used is not None:
+        live_suffix = " · live" if ctx.turn_busy else ""
+        return f"{format_tokens_short(ctx.used)} tokens{live_suffix}"
+    return None
+
+
+def _fmt_context_pct(tokens: int, size: int | None) -> str:
+    if size is None or size <= 0:
+        return ""
+    if tokens <= 0:
+        return "0%"
+    pct = (tokens / size) * 100.0
+    if pct < 0.05:
+        return "&lt;0.1%"
+    return f"{pct:.1f}%"
+
+
+def render_context_grid(
+    breakdown: ContextBreakdown, *, rows: int = 4, cols: int = 25
+) -> str:
+    """Render a proportional Unicode block-element grid of context window occupancy."""
+    total_cells = max(1, rows * cols)
+    size = breakdown.size
+    used = breakdown.used
+    if (
+        size is None
+        or size <= 0
+        or used is None
+        or used <= 0
+        or breakdown.just_compacted
+    ):
+        cells = "░" * total_cells
+    else:
+        filled = max(1, min(total_cells, int(round((used / size) * total_cells))))
+        baseline_tok = (
+            breakdown.system_and_tools_tokens
+            + breakdown.rules_tokens
+            + breakdown.checkpoint_buffer_tokens
+        )
+        tool_tok = breakdown.tool_calls_tokens
+        conv_tok = (
+            breakdown.user_messages_tokens
+            + breakdown.agent_responses_tokens
+            + breakdown.system_messages_tokens
+        )
+        weights = (baseline_tok, tool_tok, conv_tok)
+        if sum(weights) > 0:
+            base_c, tool_c, conv_c = _allocate_proportional(filled, weights)
+        else:
+            base_c, tool_c, conv_c = filled, 0, 0
+        free_c = max(0, total_cells - (base_c + tool_c + conv_c))
+        cells = ("█" * base_c) + ("▓" * tool_c) + ("▒" * conv_c) + ("░" * free_c)
+    return "\n".join(cells[i : i + cols] for i in range(0, total_cells, cols))
+
+
+def _format_tracked_file_list(
+    files: Sequence[Any], *, suffix: str = "", limit: int = 6
+) -> str:
+    shown = files[:limit]
+    parts = [
+        f"<code>{html.escape(str(f.label))}</code> (~{format_tokens_short(f.est_tokens)}{suffix})"
+        for f in shown
+    ]
+    extra = len(files) - len(shown)
+    if extra > 0:
+        parts.append(f"(+{extra} more)")
+    return ", ".join(parts)
+
+
+def _format_context_tracked_section(breakdown: ContextBreakdown) -> list[str]:
+    items: list[str] = []
+    if breakdown.rule_files:
+        items.append(
+            f"  • <b>Rules:</b> {_format_tracked_file_list(breakdown.rule_files)}"
+        )
+    if breakdown.workspace_files:
+        items.append(
+            f"  • <b>Workspace:</b> {_format_tracked_file_list(breakdown.workspace_files, suffix=', on-demand')}"
+        )
+    if breakdown.artifact_files:
+        items.append(
+            f"  • <b>Artifacts:</b> {_format_tracked_file_list(breakdown.artifact_files)}"
+        )
+    if breakdown.skills_count > 0:
+        s_word = "skill" if breakdown.skills_count == 1 else "skills"
+        items.append(
+            f"  • <b>Skills:</b> {breakdown.skills_count} {s_word} available (on-demand)"
+        )
+    if breakdown.mcp_servers:
+        shown_mcp = breakdown.mcp_servers[:8]
+        mcp_str = ", ".join(f"<code>{html.escape(n)}</code>" for n in shown_mcp)
+        extra_mcp = len(breakdown.mcp_servers) - len(shown_mcp)
+        if extra_mcp > 0:
+            mcp_str += f" (+{extra_mcp} more)"
+        items.append(f"  • <b>MCP servers:</b> {mcp_str}")
+    if not items:
+        return []
+    return ["", "<b>Tracked files</b>", *items]
+
+
+def format_context_html(
+    breakdown: ContextBreakdown,
+    *,
+    label: str,
+    model_label: str,
+    session_billed_tokens: int | None = None,
+    now: datetime | None = None,
+) -> str:
+    """Render a Telegram HTML context-window breakdown modeled after `agy /context`."""
+    conv_id = breakdown.conversation_id
+    id_part = (
+        f" · <code>{html.escape(conv_id[:8])}</code>"
+        if conv_id
+        else " · <i>no active session</i>"
+    )
+    lines = [
+        f"<b>🧠 Context — {html.escape(label)}</b>",
+        f"<b>Model:</b> {html.escape(model_label)}{id_part}",
+    ]
+
+    size = breakdown.size
+    size_prefix = "~" if breakdown.size_estimated else ""
+    if conv_id is None:
+        lines.extend(["", "No active conversation in this topic yet."])
+        if size is not None and size > 0:
+            lines.append(
+                f"<b>Window limit:</b> {size_prefix}{format_tokens_short(size)}"
+            )
+        if breakdown.auto_compact_ceiling is not None:
+            lines.append(
+                f"<i>Auto-compacts around ~{format_tokens_short(breakdown.auto_compact_ceiling)}</i>"
+            )
+        lines.extend(_format_context_tracked_section(breakdown))
+        lines.extend(["", "<i>Commands: /compact · /new · /status · /cost topic</i>"])
+        return "\n".join(lines)
+
+    if size is not None and size > 0:
+        lines.extend(["", f"<pre>{render_context_grid(breakdown)}</pre>"])
+    else:
+        lines.append("")
+
+    live_suffix = " · 🟡 live" if breakdown.turn_busy else ""
+    if breakdown.just_compacted:
+        lim_part = (
+            f" · {size_prefix}{format_tokens_short(size)} limit"
+            if size is not None and size > 0
+            else ""
+        )
+        lines.append(
+            f"<b>Active:</b> <i>compacted — exact count updates on next turn</i>{lim_part}{live_suffix}"
+        )
+    elif breakdown.used is not None and size is not None and size > 0:
+        pct_str = _fmt_context_pct(breakdown.used, size)
+        free_str = format_tokens_short(breakdown.free or 0)
+        lines.append(
+            f"<b>Active:</b> <b>{format_tokens_short(breakdown.used)} / {size_prefix}{format_tokens_short(size)}</b> "
+            f"({pct_str}) · <i>{free_str} free</i>{live_suffix}"
+        )
+    elif breakdown.used is not None:
+        lines.append(
+            f"<b>Active:</b> <b>{format_tokens_short(breakdown.used)} tokens</b>{live_suffix}"
+        )
+    else:
+        lines.append(f"<b>Active:</b> <i>no usage data recorded yet</i>{live_suffix}")
+
+    if breakdown.auto_compact_ceiling is not None:
+        ceil = breakdown.auto_compact_ceiling
+        if breakdown.used is not None and not breakdown.just_compacted:
+            if breakdown.used >= ceil:
+                lines.append(
+                    f"<i>At/near ~{format_tokens_short(ceil)} auto-compact ceiling</i>"
+                )
+            else:
+                lines.append(
+                    f"<i>Auto-compacts around ~{format_tokens_short(ceil)} "
+                    f"({breakdown.used / ceil * 100:.0f}% of ceiling)</i>"
+                )
+        else:
+            lines.append(f"<i>Auto-compacts around ~{format_tokens_short(ceil)}</i>")
+
+    def _row(glyph: str, name: str, tok: int, *, approx: bool = True, detail: str = "") -> str:
+        prefix = "~" if approx else ""
+        pct = _fmt_context_pct(tok, size)
+        pct_part = f" ({pct})" if pct else ""
+        detail_part = f" · {detail}" if detail else ""
+        return f"  • <code>{glyph}</code> <b>{name}:</b> {prefix}{format_tokens_short(tok)}{pct_part}{detail_part}"
+
+    bd_lines: list[str] = []
+    if breakdown.just_compacted:
+        if breakdown.rules_tokens > 0:
+            bd_lines.append(_row("█", "Rules", breakdown.rules_tokens))
+        if breakdown.checkpoint_buffer_tokens > 0:
+            bd_lines.append(_row("█", "Checkpoint summary", breakdown.checkpoint_buffer_tokens))
+    elif breakdown.used is not None:
+        if breakdown.has_transcript_breakdown:
+            bd_lines.append(_row("█", "System, tools &amp; skills", breakdown.system_and_tools_tokens))
+            if breakdown.rules_tokens > 0:
+                bd_lines.append(_row("█", "Rules", breakdown.rules_tokens))
+            if breakdown.checkpoint_buffer_tokens > 0:
+                bd_lines.append(_row("█", "Checkpoint summary", breakdown.checkpoint_buffer_tokens))
+            t_lbl = "1 call" if breakdown.tool_calls_count == 1 else f"{breakdown.tool_calls_count} calls"
+            a_lbl = "1 step" if breakdown.agent_responses_count == 1 else f"{breakdown.agent_responses_count} steps"
+            u_lbl = "1 msg" if breakdown.user_messages_count == 1 else f"{breakdown.user_messages_count} msgs"
+            bd_lines.append(_row("▓", "Tool calls &amp; outputs", breakdown.tool_calls_tokens, detail=t_lbl))
+            bd_lines.append(_row("▒", "Agent responses", breakdown.agent_responses_tokens, detail=a_lbl))
+            bd_lines.append(_row("▒", "User messages", breakdown.user_messages_tokens, detail=u_lbl))
+            if breakdown.system_messages_count > 0:
+                s_lbl = "1 msg" if breakdown.system_messages_count == 1 else f"{breakdown.system_messages_count} msgs"
+                bd_lines.append(_row("▒", "System messages", breakdown.system_messages_tokens, detail=s_lbl))
+        else:
+            bd_lines.append(_row("█", "System, tools &amp; context", breakdown.system_and_tools_tokens))
+            if breakdown.rules_tokens > 0:
+                bd_lines.append(_row("█", "Rules", breakdown.rules_tokens))
+        if breakdown.free is not None:
+            bd_lines.append(_row("░", "Free space", breakdown.free, approx=False))
+
+    if bd_lines:
+        lines.extend(["", "<b>Token breakdown</b>", *bd_lines])
+
+    lines.extend(["", "<b>Checkpoints</b>"])
+    ref = now if now is not None else datetime.now().astimezone()
+    tz = ref.tzinfo or timezone.utc
+    if breakdown.checkpoint_count > 0:
+        cp_word = "compaction" if breakdown.checkpoint_count == 1 else "compactions"
+        cp_parts = [f"{breakdown.checkpoint_count} {cp_word}"]
+        if breakdown.last_checkpoint_at:
+            dt = _parse_iso_utc(breakdown.last_checkpoint_at)
+            if dt is not None:
+                cp_parts.append(f"last {dt.astimezone(tz).strftime('%b %d %H:%M')}")
+        if breakdown.last_checkpoint_summary_tokens:
+            cp_parts.append(f"~{format_tokens_short(breakdown.last_checkpoint_summary_tokens)} summary")
+        if breakdown.just_compacted:
+            cp_parts.append("0 turns since")
+        else:
+            u_word = "msg" if breakdown.user_messages_count == 1 else "msgs"
+            s_word = "step" if breakdown.steps_since_checkpoint == 1 else "steps"
+            cp_parts.append(
+                f"{breakdown.user_messages_count} {u_word} / {breakdown.steps_since_checkpoint} {s_word} since"
+            )
+        lines.append(f"  • {' · '.join(cp_parts)}")
+    else:
+        u_word = "msg" if breakdown.user_messages_count == 1 else "msgs"
+        s_word = "step" if breakdown.steps_since_checkpoint == 1 else "steps"
+        lines.append(
+            f"  • None yet ({breakdown.user_messages_count} {u_word} / {breakdown.steps_since_checkpoint} {s_word} in session)"
+        )
+
+    lines.extend(_format_context_tracked_section(breakdown))
+
+    if (
+        session_billed_tokens is not None
+        and breakdown.used is not None
+        and session_billed_tokens > breakdown.used
+    ):
+        lines.extend(
+            [
+                "",
+                f"<i>Session cumulative billed: {format_tokens_short(session_billed_tokens)} tok "
+                f"(across all steps; see /cost topic)</i>",
+            ]
+        )
+
+    source_labels = {
+        "acp_live": "ACP",
+        "acp_cached": "ACP",
+        "transcript": "transcript",
+    }
+    footer_notes: list[str] = []
+    if breakdown.has_transcript_breakdown and breakdown.used_source in source_labels:
+        footer_notes.append(
+            f"<i>Total is exact from {source_labels[breakdown.used_source]}; category split is estimated from transcript.</i>"
+        )
+    elif breakdown.used is not None and not breakdown.has_transcript_breakdown and not breakdown.just_compacted:
+        footer_notes.append(
+            f"<i>Transcript unavailable — showing {source_labels.get(breakdown.used_source, 'ACP')} total only.</i>"
+        )
+    footer_notes.append("<i>Commands: /compact · /new · /status · /cost topic</i>")
+    lines.extend(["", *footer_notes])
+    return "\n".join(lines)
+
+
 def format_status_html(
     *,
     label: str,
@@ -496,6 +800,7 @@ def format_status_html(
     model_label: str,
     workspace: str | Path,
     conv_id: str | None,
+    context_status: ContextStatusInfo | None = None,
     spend_summary: str | None = None,
 ) -> str:
     """Render a clean, structured Telegram HTML message for /status."""
@@ -573,6 +878,10 @@ def format_status_html(
             f"  • <b>Session:</b> {conv_display}",
         ]
     )
+    if context_status is not None:
+        ctx_line = _format_context_status_line(context_status)
+        if ctx_line:
+            lines.append(f"  • <b>Context:</b> {ctx_line}")
     if quota_hold_summary:
         lines.append(f"  • <b>Quota hold:</b> ⏸️ {html.escape(quota_hold_summary)}")
     if spend_summary:

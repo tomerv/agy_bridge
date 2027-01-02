@@ -17,6 +17,11 @@ import psutil
 from telegram import BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import ContextTypes
 
+from agy_bridge.agy.context_usage import (
+    inspect_conversation_context,
+    read_latest_transcript_context,
+    resolve_context_status,
+)
 from agy_bridge.core.store import SENDER_BOT_BRIDGE, SENDER_USER_COMMAND
 from agy_bridge.core.topic_state import (
     QueueItem,
@@ -29,6 +34,7 @@ from agy_bridge.telegram.formatters import (
     WeeklyQuotaCycle,
     build_weekly_quota_cycle,
     format_cost_html,
+    format_context_html,
     format_duration_str,
     format_size,
     format_status_html,
@@ -61,6 +67,7 @@ BOT_COMMANDS = [
     BotCommand("new", "Start a fresh conversation in this topic (keeps files & MEMORY.md)"),
     BotCommand("compact", "Compact the current topic conversation history"),
     BotCommand("status", "Show system, bridge, agy/ACP versions, and topic status"),
+    BotCommand("context", "Show current conversation context window usage and breakdown"),
     BotCommand("files", "List or re-send artifacts in this topic's outbox"),
     BotCommand("usage", "Show model quota usage (/usage raw for raw JSON)"),
     BotCommand("cost", "Show estimated API $ cost (cycle, 24h, 7d, 30d, topic, all)"),
@@ -382,6 +389,10 @@ class BridgeCommandsMixin:
     async def _on_cmd_status(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if (tid := self._authorized_thread(update)) is not None:
             await self._cmd_status(tid)
+
+    async def _on_cmd_context(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if (tid := self._authorized_thread(update)) is not None:
+            await self._cmd_context(tid)
 
     async def _on_cmd_files(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if (tid := self._authorized_thread(update)) is not None:
@@ -949,6 +960,23 @@ class BridgeCommandsMixin:
                 quota_hold_summary = "paused (manual /resume)"
 
         conv_id = topic_row.get("conversation_id")
+        context_status = None
+        if conv_id:
+            live_ctx = self.runner.get_session_context(conv_id)
+            tail_ctx = await asyncio.to_thread(
+                read_latest_transcript_context,
+                self.runner.brain_dir,
+                conv_id,
+            )
+            context_status = resolve_context_status(
+                live_context=live_ctx,
+                cached_used=topic_row.get("context_used"),
+                cached_size=topic_row.get("context_size"),
+                cached_updated_at=topic_row.get("context_updated_at"),
+                tail_context=tail_ctx,
+                model_spec=model_spec,
+                turn_busy=bool(state and state.turn_busy),
+            )
         session_cost = (
             self.store.summarize_costs(thread_id=thread_id, conversation_id=conv_id)
             if conv_id
@@ -991,6 +1019,7 @@ class BridgeCommandsMixin:
             model_label=model_label,
             workspace=ws,
             conv_id=conv_id,
+            context_status=context_status,
             spend_summary=spend_summary,
         )
         await self._send_html(thread_id, text)
@@ -1002,6 +1031,66 @@ class BridgeCommandsMixin:
             agy_cli_version=agy_cli_version,
             acp_running=acp_status.running,
             acp_version=acp_status.version,
+            elapsed_ms=round((time.monotonic() - t0) * 1000, 1),
+        )
+
+    async def _cmd_context(self, thread_id: int) -> None:
+        t0 = time.monotonic()
+        ws = self._ensure_topic_provisioned(thread_id)
+        topic_row = self.store.get_topic(thread_id) or {}
+        state = self.topics.get(thread_id)
+        label = resolve_topic_label(thread_id, topic_row.get("label"))
+        model_spec = topic_row.get("model_spec")
+        model_label = (
+            str(model_spec.get("label"))
+            if isinstance(model_spec, dict) and model_spec.get("label")
+            else str(self.config.preset_spec(self.config.default_preset)["label"])
+        )
+        conv_id = topic_row.get("conversation_id")
+        live_ctx = self.runner.get_session_context(conv_id) if conv_id else None
+        breakdown = await asyncio.to_thread(
+            inspect_conversation_context,
+            brain_dir=self.runner.brain_dir,
+            conversation_id=conv_id,
+            workspace_dir=ws,
+            model_spec=model_spec,
+            live_context=live_ctx,
+            cached_used=topic_row.get("context_used"),
+            cached_size=topic_row.get("context_size"),
+            cached_updated_at=topic_row.get("context_updated_at"),
+            turn_busy=bool(state and state.turn_busy),
+            settings_path=self.runner.settings_path,
+        )
+        session_cost = (
+            self.store.summarize_costs(thread_id=thread_id, conversation_id=conv_id)
+            if conv_id
+            else None
+        )
+        raw_session_tokens = (
+            session_cost.get("total_tokens")
+            if isinstance(session_cost, dict)
+            else None
+        )
+        session_billed_tokens = (
+            int(raw_session_tokens)
+            if raw_session_tokens is not None and int(raw_session_tokens) > 0
+            else None
+        )
+        text = format_context_html(
+            breakdown,
+            label=label,
+            model_label=model_label,
+            session_billed_tokens=session_billed_tokens,
+        )
+        await self._send_html(thread_id, text)
+        self._log_action(
+            "cmd_context",
+            tid=thread_id,
+            sid=conv_id,
+            used=breakdown.used,
+            size=breakdown.size,
+            just_compacted=breakdown.just_compacted,
+            checkpoints=breakdown.checkpoint_count,
             elapsed_ms=round((time.monotonic() - t0) * 1000, 1),
         )
 

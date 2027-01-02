@@ -33,6 +33,7 @@ from telegram.ext import (
 )
 
 from agy_bridge.agy.acp import AcpError
+from agy_bridge.agy.context_usage import read_latest_transcript_context
 from agy_bridge.agy.pricing import refresh_model_pricing
 from agy_bridge.agy.runner import AgyRunner, AgyTurnResult
 from agy_bridge.core.config import EX_CONFIG, BridgeConfig
@@ -198,6 +199,7 @@ class AgyBridge(
             ("new", self._on_cmd_new),
             ("compact", self._on_cmd_compact),
             ("status", self._on_cmd_status),
+            ("context", self._on_cmd_context),
             ("files", self._on_cmd_files),
             ("usage", self._on_cmd_usage),
             ("cost", self._on_cmd_cost),
@@ -1876,6 +1878,47 @@ class AgyBridge(
                 )
             if result.conversation_id and result.conversation_id != conv_id:
                 self.store.set_conversation_id(tid, result.conversation_id)
+
+            effective_cid = result.conversation_id or conv_id
+            ctx_used = getattr(result, "context_used", None)
+            ctx_size = getattr(result, "context_size", None)
+            try:
+                if turn_kind == "compact" and not result.cancelled and not result.error:
+                    tail_ctx = await asyncio.to_thread(
+                        read_latest_transcript_context,
+                        self.runner.brain_dir,
+                        effective_cid,
+                    )
+                    if tail_ctx is not None and tail_ctx.just_compacted:
+                        self.store.set_topic_context(
+                            tid,
+                            used=None,
+                            size=ctx_size,
+                            preserve_size=True,
+                        )
+                        self.runner.clear_session_context(
+                            effective_cid, keep_size=True
+                        )
+                    elif ctx_used is not None or ctx_size is not None:
+                        self.store.set_topic_context(
+                            tid,
+                            used=ctx_used,
+                            size=ctx_size,
+                            preserve_size=True,
+                        )
+                elif ctx_used is not None or ctx_size is not None:
+                    self.store.set_topic_context(
+                        tid,
+                        used=ctx_used,
+                        size=ctx_size,
+                        preserve_size=True,
+                    )
+            except Exception as exc:
+                LOGGER.warning(
+                    "Failed persisting topic context for topic %s: %s",
+                    tid,
+                    format_exception_text(exc),
+                )
 
             if result.cancelled and state.steered:
                 state.steered = False
