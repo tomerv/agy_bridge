@@ -1150,7 +1150,8 @@ class FormattersAndModelsTest(unittest.TestCase):
         self.assertEqual(len(grid_lines), 4)
         self.assertTrue(all(len(line) == 25 for line in grid_lines))
         self.assertEqual(len(grid.replace("\n", "")), 100)
-        self.assertGreaterEqual(sum(1 for ch in grid if ch in "█▓▒"), 1)
+        self.assertLessEqual(set(grid.replace("\n", "")), set("#=+."))
+        self.assertGreaterEqual(sum(1 for ch in grid if ch in "#=+"), 1)
 
         rendered = format_context_html(
             bd,
@@ -1165,6 +1166,10 @@ class FormattersAndModelsTest(unittest.TestCase):
         self.assertIn("3 compactions · last Jan 02 07:47 · ~4.2K summary · 2 msgs / 45 steps since", rendered)
         self.assertIn("(+2 more)", rendered)
         self.assertIn("Session cumulative billed: 2.50M tok", rendered)
+        self.assertIn("<code>#</code> <b>System, tools &amp; skills:</b>", rendered)
+        self.assertIn("<code>=</code> <b>Tool calls &amp; outputs:</b>", rendered)
+        self.assertIn("<code>+</code> <b>Agent responses:</b>", rendered)
+        self.assertIn("<code>.</code> <b>Free space:</b>", rendered)
         self.assertIn("Total is exact from ACP", rendered)
 
         bd_cp = ContextBreakdown(
@@ -1201,7 +1206,7 @@ class FormattersAndModelsTest(unittest.TestCase):
             mcp_servers=(),
         )
         cp_grid = render_context_grid(bd_cp)
-        self.assertEqual(cp_grid.replace("\n", ""), "░" * 100)
+        self.assertEqual(cp_grid.replace("\n", ""), "." * 100)
         cp_html = format_context_html(bd_cp, label="General", model_label="Orchestrator (Neon)")
         self.assertIn("compacted — exact count updates on next turn", cp_html)
         self.assertIn("0 turns since", cp_html)

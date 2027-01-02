@@ -515,7 +515,7 @@ def _fmt_context_pct(tokens: int, size: int | None) -> str:
 def render_context_grid(
     breakdown: ContextBreakdown, *, rows: int = 4, cols: int = 25
 ) -> str:
-    """Render a proportional Unicode block-element grid of context window occupancy."""
+    """Render a proportional ASCII grid of context window occupancy with uniform width."""
     total_cells = max(1, rows * cols)
     size = breakdown.size
     used = breakdown.used
@@ -526,7 +526,7 @@ def render_context_grid(
         or used <= 0
         or breakdown.just_compacted
     ):
-        cells = "░" * total_cells
+        cells = "." * total_cells
     else:
         filled = max(1, min(total_cells, int(round((used / size) * total_cells))))
         baseline_tok = (
@@ -546,7 +546,7 @@ def render_context_grid(
         else:
             base_c, tool_c, conv_c = filled, 0, 0
         free_c = max(0, total_cells - (base_c + tool_c + conv_c))
-        cells = ("█" * base_c) + ("▓" * tool_c) + ("▒" * conv_c) + ("░" * free_c)
+        cells = ("#" * base_c) + ("=" * tool_c) + ("+" * conv_c) + ("." * free_c)
     return "\n".join(cells[i : i + cols] for i in range(0, total_cells, cols))
 
 
@@ -685,31 +685,31 @@ def format_context_html(
     bd_lines: list[str] = []
     if breakdown.just_compacted:
         if breakdown.rules_tokens > 0:
-            bd_lines.append(_row("█", "Rules", breakdown.rules_tokens))
+            bd_lines.append(_row("#", "Rules", breakdown.rules_tokens))
         if breakdown.checkpoint_buffer_tokens > 0:
-            bd_lines.append(_row("█", "Checkpoint summary", breakdown.checkpoint_buffer_tokens))
+            bd_lines.append(_row("#", "Checkpoint summary", breakdown.checkpoint_buffer_tokens))
     elif breakdown.used is not None:
         if breakdown.has_transcript_breakdown:
-            bd_lines.append(_row("█", "System, tools &amp; skills", breakdown.system_and_tools_tokens))
+            bd_lines.append(_row("#", "System, tools &amp; skills", breakdown.system_and_tools_tokens))
             if breakdown.rules_tokens > 0:
-                bd_lines.append(_row("█", "Rules", breakdown.rules_tokens))
+                bd_lines.append(_row("#", "Rules", breakdown.rules_tokens))
             if breakdown.checkpoint_buffer_tokens > 0:
-                bd_lines.append(_row("█", "Checkpoint summary", breakdown.checkpoint_buffer_tokens))
+                bd_lines.append(_row("#", "Checkpoint summary", breakdown.checkpoint_buffer_tokens))
             t_lbl = "1 call" if breakdown.tool_calls_count == 1 else f"{breakdown.tool_calls_count} calls"
             a_lbl = "1 step" if breakdown.agent_responses_count == 1 else f"{breakdown.agent_responses_count} steps"
             u_lbl = "1 msg" if breakdown.user_messages_count == 1 else f"{breakdown.user_messages_count} msgs"
-            bd_lines.append(_row("▓", "Tool calls &amp; outputs", breakdown.tool_calls_tokens, detail=t_lbl))
-            bd_lines.append(_row("▒", "Agent responses", breakdown.agent_responses_tokens, detail=a_lbl))
-            bd_lines.append(_row("▒", "User messages", breakdown.user_messages_tokens, detail=u_lbl))
+            bd_lines.append(_row("=", "Tool calls &amp; outputs", breakdown.tool_calls_tokens, detail=t_lbl))
+            bd_lines.append(_row("+", "Agent responses", breakdown.agent_responses_tokens, detail=a_lbl))
+            bd_lines.append(_row("+", "User messages", breakdown.user_messages_tokens, detail=u_lbl))
             if breakdown.system_messages_count > 0:
                 s_lbl = "1 msg" if breakdown.system_messages_count == 1 else f"{breakdown.system_messages_count} msgs"
-                bd_lines.append(_row("▒", "System messages", breakdown.system_messages_tokens, detail=s_lbl))
+                bd_lines.append(_row("+", "System messages", breakdown.system_messages_tokens, detail=s_lbl))
         else:
-            bd_lines.append(_row("█", "System, tools &amp; context", breakdown.system_and_tools_tokens))
+            bd_lines.append(_row("#", "System, tools &amp; context", breakdown.system_and_tools_tokens))
             if breakdown.rules_tokens > 0:
-                bd_lines.append(_row("█", "Rules", breakdown.rules_tokens))
+                bd_lines.append(_row("#", "Rules", breakdown.rules_tokens))
         if breakdown.free is not None:
-            bd_lines.append(_row("░", "Free space", breakdown.free, approx=False))
+            bd_lines.append(_row(".", "Free space", breakdown.free, approx=False))
 
     if bd_lines:
         lines.extend(["", "<b>Token breakdown</b>", *bd_lines])
